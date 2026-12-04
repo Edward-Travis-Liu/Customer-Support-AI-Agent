@@ -10,7 +10,7 @@ effective_date: 2026-06-01
 
 ## Uptime commitment
 
-Orbitly commits to 99.9% monthly uptime for Enterprise workspaces, excluding scheduled maintenance announced at least 72 hours in advance.
+We commit to 99.9% monthly uptime for Enterprise workspaces, excluding scheduled maintenance announced at least 72 hours in advance.
 
 ## Service credits
 

@@ -52,4 +52,38 @@ def public_account(c: dict) -> dict:
     for key in ("balance_due", "account_manager", "scheduled_change"):
         if c.get(key):
             out[key] = c[key]
+    note = status_note(c)
+    if note:
+        out["status_note"] = note
     return out
+
+
+def billing_history(c: dict) -> list[dict]:
+    """Mock invoices: the last charge plus earlier charges on the same cycle (up to 12 months back)."""
+    lc = c.get("last_charge")
+    if not lc:
+        return []
+    today = date.today()
+    step = 30 if c.get("billing") == "monthly" else 365
+    out = []
+    for i, days in enumerate(range(lc["days_ago"], 366, step)):
+        out.append({"charge_id": f"ch_{c['customer_id'][4:]}_{i + 1}", "date": str(today - timedelta(days=days)),
+                    "amount": lc["amount"], "currency": lc["currency"],
+                    "description": f"{c['tier'].title()} {c.get('billing') or ''} subscription".replace("  ", " "),
+                    "refunded": bool(lc.get("refunded")) if i == 0 else False, "most_recent": i == 0})
+    return out
+
+
+def status_note(c: dict) -> str | None:
+    """Plain-language explanation of a non-active status. Shown to the customer by code, not left to the model."""
+    status = c["contract_status"]
+    if status == "expired":
+        return ("Your Pro subscription has expired, so your workspace is running with Free plan limits. "
+                "You can reactivate Pro at any time.")
+    if status == "past_due":
+        due = f" (${c['balance_due']:.2f} due)" if c.get("balance_due") else ""
+        return (f"Your account is past due{due}. Please update your card under Settings > Billing to settle the "
+                "balance; until then refunds and plan changes are paused.")
+    if status == "cancelled":
+        return "Your subscription is cancelled and will not renew."
+    return None

@@ -60,7 +60,8 @@ class FakeLLM:
         self.calls.append((provider, body))
         text = body["messages"][0]["content"] or ""
         if "routing classifier" in text:
-            return httpx.Response(200, json=completion(json.dumps(self.classify)))
+            out = self.classify if isinstance(self.classify, str) else json.dumps(self.classify)
+            return httpx.Response(200, json=completion(out))
         if "check a support answer for grounding" in text:
             return httpx.Response(200, json=completion(json.dumps(self.verify)))
         step = self.plan.pop(0)

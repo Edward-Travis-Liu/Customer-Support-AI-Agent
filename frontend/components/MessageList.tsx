@@ -21,6 +21,7 @@ function renderWithCitations(text: string, ids: string[]) {
 
 const OUTCOME_LABEL: Record<string, string> = {
   escalated: "Escalated to human",
+  clarify: "Asked to clarify",
   out_of_scope: "Out of scope",
   blocked: "Blocked by guardrail",
   degraded: "Degraded mode",
@@ -37,12 +38,12 @@ export function MessageList({ messages, onRetry }: { messages: UIMessage[]; onRe
     return (
       <div className="messages empty">
         <div className="welcome">
-          <h2>Hi! I'm the Orbitly support assistant.</h2>
+          <h2>Hi! I'm the customer support assistant.</h2>
           <p>Ask a policy question, or verify with your email and PIN to manage your plan. Try:</p>
           <ul>
             <li>"What's your refund policy for annual Pro plans?"</li>
             <li>"I'm alice@example.com, PIN 1234. Can I get a refund for my last charge?"</li>
-            <li>"Do you offer a student discount?" (not covered, so it escalates)</li>
+            <li>"Do you offer a student discount?" (not covered: it asks you to clarify once, then escalates)</li>
           </ul>
         </div>
       </div>

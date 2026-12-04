@@ -1,6 +1,6 @@
-# Orbitly Support Agent
+# Customer Support Agent
 
-A full-stack customer support agent for a fictional SaaS ("Orbitly", Free / Pro / Enterprise plans). It answers by **streaming chat** or **live voice**, grounds policy answers in a **pgvector RAG index**, chains **tools** to verify identity, check the subscription and contract, pull tier-specific docs and take an action, and **escalates** when it isn't confident. Every step is visible live in the UI and in an **observability drawer** (prompts, latency, tokens, estimated cost).
+A full-stack customer support agent for a fictional project-management service (Free / Pro / Enterprise plans). It answers by **streaming chat** or **live voice**, grounds policy answers in a **pgvector RAG index**, chains **tools** to verify identity, check the subscription and contract, pull tier-specific docs and take an action, and **escalates** when it isn't confident. Every step is visible live in the UI and in an **observability drawer** (prompts, latency, tokens, estimated cost).
 
 - **Live demo:** `<your Vercel URL>` (the backend runs on a free tier and sleeps when idle, so the first request can take 30 to 60 s)
 - **Walkthrough:** `<your Loom URL>`
@@ -141,6 +141,20 @@ Hybrid search in a single SQL query (`backend/app/rag/retriever.py`):
 > |---|---|---|---|
 > | heading (default) | … | … | … |
 > | fixed 120-token windows | … | … | … |
+
+ingested 46 chunks with strategy=heading
+ingested 26 chunks with strategy=fixed
+24 answerable questions, k=4
+
+strategy     hit@1   hit@4     MRR
+heading       0.92    1.00    0.96
+fixed         0.79    1.00    0.89
+
+Top-1 cosine similarity (heading strategy)
+  answerable:   min 0.650  median 0.786
+  unanswerable: max 0.705  median 0.584
+  current RETRIEVAL_MIN_SIMILARITY = 0.62
+  distributions overlap: the similarity gate alone cannot separate them, which is why the grounding verifier exists as a second check
 
 If the two similarity distributions overlap (they usually do somewhat), that is exactly why there is a second check: the similarity gate catches clearly unrelated questions cheaply, and the grounding verifier catches plausible-sounding but unsupported answers.
 

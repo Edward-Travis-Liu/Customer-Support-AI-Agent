@@ -48,6 +48,7 @@ button.small, .small { font-size: 12px; }
 .tag.ok { background: #dcfce7; color: #166534; }
 .tag.warn, .outcome-degraded, .outcome-interrupted { background: #fef3c7; color: #92400e; }
 .outcome-escalated { background: #e0e7ff; color: #3730a3; }
+.outcome-clarify { background: #e0f2fe; color: #075985; }
 .outcome-blocked, .outcome-out_of_scope { background: #fee2e2; color: #991b1b; }
 .unheard, .unspoken { color: var(--muted); }
 .unheard { text-decoration: line-through; }

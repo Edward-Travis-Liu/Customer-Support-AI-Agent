@@ -17,7 +17,10 @@ class Phase(str, Enum):
     ACT = "act"              # execute tool calls (policy-checked, retried)
     VERIFY = "verify"        # grounding + citation checks on the draft answer
     RESPOND = "respond"      # deliver the verified answer
-    ESCALATE = "escalate"    # low confidence / out of budget -> human handoff
+    CONFIRM = "confirm"      # "yes" to a pending proposal -> execute it deterministically (no LLM)
+    DISMISS = "dismiss"      # "no" to a pending proposal  -> clear it and acknowledge (no LLM)
+    CLARIFY = "clarify"      # unclear request or no confident match -> ask one short question
+    ESCALATE = "escalate"    # still unclear after clarifying / high risk / out of budget -> human handoff
     DECLINE = "decline"      # out of scope
     DEGRADED = "degraded"    # LLM unavailable -> safe canned reply
     DONE = "done"
@@ -26,6 +29,7 @@ class Phase(str, Enum):
 @dataclass
 class SessionState:
     verified_customer_id: str | None = None
+    verified_email: str | None = None
     customer_name: str | None = None
     tier: str | None = None
     contract_status: str | None = None
@@ -34,6 +38,7 @@ class SessionState:
     pending_action: dict | None = None      # proposed action awaiting the customer's explicit "yes"
     completed_actions: list[dict] = field(default_factory=list)
     tickets: list[str] = field(default_factory=list)
+    clarification_pending: bool = False     # the previous assistant turn asked the customer to clarify
 
     @property
     def verification_locked(self) -> bool:
@@ -71,6 +76,8 @@ class TurnState:
     in_scope: bool = True
     requires_policy: bool = True
     intent: str = "unknown"
+    clear: bool = True
+    high_risk: bool = False
     llm_steps: int = 0
     regenerations: int = 0
     searched: bool = False
@@ -80,3 +87,15 @@ class TurnState:
     tool_outputs: list[dict] = field(default_factory=list)        # account/tool facts (also evidence)
     escalated: bool = False
     tool_failures: int = 0
+    completed_actions: list[dict] = field(default_factory=list)   # actions executed in THIS turn
+    proposals: list[dict] = field(default_factory=list)           # action proposals returned in THIS turn
+    refusals: list[str] = field(default_factory=list)             # actions refused by business rules THIS turn
+    resolved_pending: bool = False
+    confirmed_by_code: bool = False                               # deterministic "yes" path is executing
+    status_note: str | None = None                                # non-active account status seen this turn                                # this turn confirmed or dismissed a proposal
+
+    @property
+    def action_backed(self) -> bool:
+        """The reply is about an action the tools proposed, executed or refused this turn: the tool result is
+        the evidence, so the reply never escalates (worst case it restates the tool result)."""
+        return bool(self.completed_actions or self.proposals or self.refusals)

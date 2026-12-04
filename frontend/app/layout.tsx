@@ -2,7 +2,7 @@ import "./globals.css";
 import type { Metadata } from "next";
 
 export const metadata: Metadata = {
-  title: "Orbitly Support Agent",
+  title: "Customer Support Agent",
   description: "Customer support AI agent with chat, voice, RAG grounding and tool orchestration",
 };
 

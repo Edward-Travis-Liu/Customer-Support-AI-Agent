@@ -14,7 +14,15 @@ Pro is billed monthly or annually in advance, on the same calendar day as the or
 
 ## Failed payments and past-due accounts
 
-If a Pro payment fails, Orbitly retries the card on days 3, 5 and 7. After the third failed retry the account becomes past due. Past-due accounts keep working for 14 days, then become read-only until the balance is paid. Customers can update their card under Settings > Billing.
+If a Pro payment fails, we retry the card on days 3, 5 and 7. After the third failed retry the account becomes past due. Past-due accounts keep working for 14 days, then become read-only until the balance is paid. Customers can update their card under Settings > Billing.
+
+## Expired subscriptions
+
+A Pro subscription expires when it is cancelled and the paid period ends, or when it is not renewed. An expired workspace keeps all of its data but runs with Free plan limits: workspaces above 3 projects or 5 members become read-only, and integrations, automation rules and API access stop. Expiry notices are sent by email on the day of expiry.
+
+## Reactivating a subscription
+
+An expired Pro subscription can be reactivated at any time. Reactivation takes effect immediately, the first charge is made on the day of reactivation, and all Pro features and read-only workspaces are restored. A past-due account cannot be reactivated or changed until the outstanding balance is paid by updating the card under Settings > Billing.
 
 ## Invoices and receipts
 
@@ -22,7 +30,7 @@ Every charge produces a PDF invoice available under Settings > Billing > Invoice
 
 ## Taxes
 
-Orbitly charges sales tax or VAT where required by law. Customers with a valid VAT ID in the EU are billed under the reverse-charge mechanism.
+We charge sales tax or VAT where required by law. Customers with a valid VAT ID in the EU are billed under the reverse-charge mechanism.
 
 ## Payment methods {tiers=pro}
 

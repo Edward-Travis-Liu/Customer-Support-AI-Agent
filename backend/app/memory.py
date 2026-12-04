@@ -7,7 +7,7 @@ from psycopg.types.json import Jsonb
 
 from app.agent.state import SessionState
 from app.config import get_settings
-from app.db import connection
+from app.db import connection, fetch
 
 
 async def load_session(session_id: str) -> SessionState:
@@ -35,10 +35,9 @@ async def history(session_id: str, limit: int | None = None) -> list[dict]:
     """Recent user/assistant turns for the prompt. Tool calls are not replayed: their durable outcomes
     already live in SessionState, which keeps the prompt short and avoids stale tool results."""
     limit = limit or get_settings().history_messages
-    async with connection() as conn:
-        rows = await (await conn.execute(
-            "SELECT role, content, mode, meta, created_at FROM messages WHERE session_id = %s ORDER BY id DESC LIMIT %s",
-            (session_id, limit))).fetchall()
+    rows = await fetch(
+        "SELECT role, content, mode, meta, created_at FROM messages WHERE session_id = %s ORDER BY id DESC LIMIT %s",
+        (session_id, limit))
     return [dict(r) for r in reversed(rows)]
 
 
@@ -66,8 +65,7 @@ async def save_run(run_id: str, session_id: str, user_message: str, mode: str, o
 
 
 async def runs(session_id: str, limit: int = 20) -> list[dict]:
-    async with connection() as conn:
-        rows = await (await conn.execute(
-            "SELECT id, user_message, mode, outcome, spans, totals, created_at FROM runs WHERE session_id = %s "
-            "ORDER BY created_at DESC LIMIT %s", (session_id, limit))).fetchall()
+    rows = await fetch(
+        "SELECT id, user_message, mode, outcome, spans, totals, created_at FROM runs WHERE session_id = %s "
+        "ORDER BY created_at DESC LIMIT %s", (session_id, limit))
     return [dict(r) for r in rows]

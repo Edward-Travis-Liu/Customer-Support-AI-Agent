@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 import logging
 from contextlib import asynccontextmanager
 
@@ -17,11 +18,12 @@ from app import chaos, memory
 from app.agent import crm
 from app.agent.loop import AgentRun
 from app.config import get_settings
-from app.db import close_pool, connection, init_pool
+from app.db import close_pool, connection, fetch, init_pool
 from app.llm.client import LLMUnavailable, ProviderError, get_llm
 from app.rag.embed import warmup
 
-log = logging.getLogger("support-agent")
+logging.basicConfig(level=logging.INFO, format="%(levelname)s:     %(name)s: %(message)s")
+log = logging.getLogger("support_agent")
 
 
 @asynccontextmanager
@@ -32,7 +34,7 @@ async def lifespan(app: FastAPI):
     await close_pool()
 
 
-app = FastAPI(title="Orbitly Support Agent", lifespan=lifespan)
+app = FastAPI(title="Customer Support Agent", lifespan=lifespan)
 app.add_middleware(CORSMiddleware, allow_origins=[o.strip() for o in get_settings().cors_origins.split(",")],
                    allow_methods=["*"], allow_headers=["*"])
 
@@ -57,12 +59,12 @@ def _sse(event: str, data: dict) -> str:
 
 @app.get("/api/health")
 async def health():
-    async with connection() as conn:
-        n = (await (await conn.execute("SELECT count(*) AS n FROM chunks WHERE strategy = %s",
-                                       (get_settings().chunk_strategy,))).fetchone())["n"]
+    n = (await fetch("SELECT count(*) AS n FROM chunks WHERE strategy = %s",
+                     (get_settings().chunk_strategy,), one=True))["n"]
     llm = get_llm()
     return {"ok": True, "chunks": n, "providers": [
-        {"name": p.name, "configured": p.configured, "circuit_open": p.open_until > asyncio.get_event_loop().time()}
+        {"name": p.name, "configured": p.configured, "models": p.models,
+         "circuit_open": {m: llm.is_open(p, m) for m in set(p.models.values())}}
         for p in llm.providers]}
 
 

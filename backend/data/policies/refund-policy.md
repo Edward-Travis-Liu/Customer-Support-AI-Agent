@@ -8,11 +8,11 @@ effective_date: 2026-09-01
 
 # Refund Policy
 
-This policy explains when Orbitly refunds subscription charges. Refunds are always issued to the original payment method and take 5 to 10 business days to appear.
+This policy explains when we refund subscription charges. Refunds are always issued to the original payment method and take 5 to 10 business days to appear.
 
 ## Free plan {tiers=free}
 
-The Free plan is never charged, so there is nothing to refund. If a Free customer sees an Orbitly charge on a statement, it usually belongs to another workspace they own; support should verify the workspace before taking any action.
+The Free plan is never charged, so there is nothing to refund. If a Free customer sees a charge from us on a statement, it usually belongs to another workspace they own; support should verify the workspace before taking any action.
 
 ## Pro monthly subscriptions {tiers=pro}
 

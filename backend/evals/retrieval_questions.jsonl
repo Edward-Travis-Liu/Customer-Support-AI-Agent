@@ -19,6 +19,6 @@
 {"q": "What happens to my data when I cancel Pro?", "contains": "Data is never deleted because of a cancellation", "tiers": ["pro"]}
 {"q": "How long do deleted tasks stay in the trash on Enterprise?", "contains": "90 days on Enterprise", "tiers": ["enterprise"]}
 {"q": "Can I cancel our enterprise contract early?", "contains": "notice period in the signed contract", "tiers": ["enterprise"]}
-{"q": "When are users removed in Okta deactivated in Orbitly?", "contains": "within 15 minutes", "tiers": ["enterprise"]}
+{"q": "When are users removed in Okta deactivated in the product?", "contains": "within 15 minutes", "tiers": ["enterprise"]}
 {"q": "What are your support hours for Pro customers?", "contains": "08:00 to 20:00 UTC", "tiers": ["pro"]}
 {"q": "Can I add my VAT ID to invoices?", "contains": "VAT or tax ID", "tiers": null}

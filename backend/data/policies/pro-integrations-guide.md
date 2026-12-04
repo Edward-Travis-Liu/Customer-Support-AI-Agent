@@ -14,7 +14,7 @@ Go to Settings > Integrations > Slack and click Connect. Choose the Slack channe
 
 ## Connecting GitHub
 
-Go to Settings > Integrations > GitHub, install the Orbitly GitHub app on the repositories you want, and link a repository to a project. Mentioning a task ID like ORB-123 in a pull request title links the pull request to that task.
+Go to Settings > Integrations > GitHub, install our GitHub app on the repositories you want, and link a repository to a project. Mentioning a task ID like TASK-123 in a pull request title links the pull request to that task.
 
 ## Automation rules
 

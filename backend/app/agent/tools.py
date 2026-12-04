@@ -19,11 +19,12 @@ from __future__ import annotations
 import asyncio
 import math
 import random
+from datetime import date, timedelta
 from dataclasses import dataclass
 from typing import Awaitable, Callable
 
 from app import chaos
-from app.agent import crm
+from app.agent import crm, guardrails
 from app.agent.state import SessionState, TurnState
 from app.config import get_settings
 from app.rag import retriever
@@ -53,6 +54,8 @@ async def _simulated_latency():
 # ---------------------------------------------------------------- handlers
 
 async def verify_identity(args: dict, s: SessionState, t: TurnState) -> dict:
+    if s.verified_customer_id and (args.get("email") or "").strip().lower() == s.verified_email:
+        return {"verified": True, "customer_id": s.verified_customer_id, "name": s.customer_name, "cached": True}
     if s.verification_locked:
         raise Refused("Verification is locked after 3 failed attempts. Offer to escalate to a human agent.")
     await _simulated_latency()
@@ -63,6 +66,7 @@ async def verify_identity(args: dict, s: SessionState, t: TurnState) -> dict:
         return {"verified": False, "attempts_left": left,
                 "message": "Email and PIN do not match." if left else "Verification locked."}
     s.verified_customer_id, s.customer_name = customer["customer_id"], customer["name"]
+    s.verified_email = customer["email"]
     s.account_loaded, s.pending_action = False, None
     return {"verified": True, "customer_id": customer["customer_id"], "name": customer["name"]}
 
@@ -73,7 +77,20 @@ async def get_account(args: dict, s: SessionState, t: TurnState) -> dict:
     await _simulated_latency()
     account = crm.public_account(crm.get(s.verified_customer_id))
     s.tier, s.contract_status, s.account_loaded = account["tier"], account["contract_status"], True
+    if account.get("status_note"):
+        t.status_note = account["status_note"]
     return account
+
+
+async def get_billing_history(args: dict, s: SessionState, t: TurnState) -> dict:
+    if not s.verified_customer_id:
+        raise Refused("Identity is not verified. Ask for the account email and 4-digit support PIN first.")
+    await _simulated_latency()
+    charges = crm.billing_history(crm.get(s.verified_customer_id))
+    return {"charges": charges, "count": len(charges),
+            "note": "These are ALL charges on the account for the last 12 months. If the customer mentions a charge "
+                    "that is not in this list, say you cannot find it and ask for the invoice number or date; never "
+                    "discuss or act on a charge that is not listed."}
 
 
 async def search_policies(args: dict, s: SessionState, t: TurnState) -> dict:
@@ -85,7 +102,7 @@ async def search_policies(args: dict, s: SessionState, t: TurnState) -> dict:
     t.any_confident_retrieval |= result.confident
     if not result.confident:
         return {"results": [], "confidence": "low", "top_similarity": round(result.top_similarity, 3),
-                "note": "No policy passage is relevant enough to answer from. Do not guess: escalate to a human."}
+                "note": "No policy passage is relevant enough to answer from. Do not guess or answer from memory."}
     for hit in result.hits:
         t.evidence[hit.cite_id] = hit.for_prompt()
     return {"tier_filter": tiers or "none (customer not verified)", "confidence": "ok",
@@ -93,8 +110,43 @@ async def search_policies(args: dict, s: SessionState, t: TurnState) -> dict:
             "results": [h.for_prompt() for h in result.hits]}
 
 
+def action_policy_query(action: str | None, customer: dict, target: str | None) -> str:
+    tier, billing = customer["tier"], customer.get("billing") or ""
+    if action == "refund_last_charge":
+        return f"refund for {tier} {billing} subscription charge"
+    if action == "change_plan":
+        order = ["free", "pro", "enterprise"]
+        direction = "downgrading" if target in order and order.index(target) < order.index(tier) else "upgrading"
+        return f"{direction} from {tier} to {target} plan change"
+    if action == "cancel_subscription":
+        return f"cancelling a {tier} subscription"
+    if action == "reactivate_subscription":
+        return f"reactivating an expired {tier} subscription"
+    return f"{action} {tier}"
+
+
+async def _policy_for_action(action, customer, target, s: SessionState, t: TurnState) -> list[dict]:
+    result = await retriever.search(action_policy_query(action, customer, target), tiers=[customer["tier"]], k=2)
+    t.searched = True
+    t.best_similarity = max(t.best_similarity, result.top_similarity)
+    t.any_confident_retrieval |= result.confident
+    if not result.confident:
+        return []
+    for hit in result.hits:
+        t.evidence[hit.cite_id] = hit.for_prompt()
+    return [h.for_prompt() for h in result.hits]
+
+
 def _months_used(days: int) -> int:
     return max(1, math.ceil(days / 30))
+
+
+def _period_end(c: dict, raw: bool = False) -> str:
+    days = c.get("renews_in_days")
+    if days is None:
+        return "" if not raw else None
+    when = str(date.today() + timedelta(days=days))
+    return when if raw else f" on {when}"
 
 
 def _check_eligibility(action: str, c: dict, target_tier: str | None) -> tuple[str, dict]:
@@ -133,7 +185,17 @@ def _check_eligibility(action: str, c: dict, target_tier: str | None) -> tuple[s
             return "Create a sales handoff for an Enterprise upgrade (an account executive replies within 2 business days)", {"handoff": True}
         if target_tier == "pro":
             return "Upgrade to Pro immediately (first charge today)", {"new_tier": "pro"}
-        return "Downgrade to Free at the end of the current billing period (no partial refund)", {"scheduled_change": "downgrade to free at period end"}
+        return (f"Downgrade to Free at the end of the current billing period{_period_end(c)} (no partial refund)",
+                {"scheduled_change": "downgrade to free at period end", "effective_date": _period_end(c, raw=True)})
+    if action == "reactivate_subscription":
+        if status == "past_due":
+            raise Refused("Past-due accounts cannot be reactivated until the balance is paid: update the card under "
+                          "Settings > Billing.")
+        if status not in ("expired", "cancelled"):
+            raise Refused(f"The subscription is {status}; there is nothing to reactivate.")
+        price = (lc or {}).get("amount")
+        cost = f" (${price:.2f}/{'month' if c['billing'] == 'monthly' else 'year'}, first charge today)" if price else ""
+        return f"Reactivate {tier.title()} immediately{cost}", {"reactivate": True}
     if action == "cancel_subscription":
         if tier == "free":
             raise Refused("Free plans have no subscription to cancel.")
@@ -141,7 +203,8 @@ def _check_eligibility(action: str, c: dict, target_tier: str | None) -> tuple[s
             raise Refused("Enterprise contracts cannot be cancelled by support; route to the account manager.")
         if status in ("expired", "cancelled"):
             raise Refused("The subscription is already expired or cancelled.")
-        return "Cancel Pro at the end of the current billing period (no automatic refund)", {"scheduled_change": "cancel at period end"}
+        return (f"Cancel Pro at the end of the current billing period{_period_end(c)} (no automatic refund)",
+                {"scheduled_change": "cancel at period end", "effective_date": _period_end(c, raw=True)})
     raise Refused(f"Unknown action {action}.")
 
 
@@ -152,14 +215,26 @@ async def execute_action(args: dict, s: SessionState, t: TurnState) -> dict:
         raise Refused("Call get_account first so the action is checked against the current plan and contract.")
     action, target = args.get("action"), args.get("target_tier")
     customer = crm.get(s.verified_customer_id)
-    summary, effect = _check_eligibility(action, customer, target)
+    # Policy-governed actions always consult the governing policy, enforced here rather than trusted to the
+    # model. The query is built from the structured action + verified tier, not from the customer's raw
+    # wording, so typos ("plantofree") can't sink retrieval. Passages become citable evidence for the reply.
+    policy = await _policy_for_action(action, customer, target, s, t)
+    try:
+        summary, effect = _check_eligibility(action, customer, target)
+    except Refused as e:
+        t.refusals.append(str(e))
+        raise Refused(f"{e} Relevant policy ids: {[p['id'] for p in policy] or 'none'}.")
     proposal = {"action": action, "target_tier": target, "summary": summary}
 
     pending = s.pending_action
     same = pending and pending["action"] == action and pending.get("target_tier") == target
-    if not args.get("confirm") or not same or pending["proposed_in_run"] == t.run_id:
+    # confirm=true counts only if the proposal came from an earlier turn AND the customer actually said yes in
+    # this message: the model cannot turn "no, just that other charge" into a confirmation.
+    said_yes = t.confirmed_by_code or guardrails.contains_affirmation(t.user_message)
+    if not args.get("confirm") or not same or pending["proposed_in_run"] == t.run_id or not said_yes:
         s.pending_action = {**proposal, "proposed_in_run": t.run_id}
-        return {"status": "confirmation_required", "proposal": summary,
+        t.proposals.append({"summary": summary, "cite": policy[0]["id"] if policy else None})
+        return {"status": "confirmation_required", "proposal": summary, "governing_policy": policy,
                 "instruction": "Describe this to the customer and ask for an explicit yes. Call again with confirm=true only after they agree."}
 
     await _simulated_latency()
@@ -168,20 +243,48 @@ async def execute_action(args: dict, s: SessionState, t: TurnState) -> dict:
     if "new_tier" in effect:
         customer["tier"] = effect["new_tier"]
         s.tier = effect["new_tier"]
+    if effect.get("reactivate"):
+        customer["contract_status"] = "active"
+        customer["renews_in_days"] = 30 if customer.get("billing") == "monthly" else 365
+        customer["last_charge"] = {**(customer.get("last_charge") or {"currency": "USD", "amount": 0.0}), "days_ago": 0,
+                                   "refunded": False}
+        s.contract_status = "active"
     if "scheduled_change" in effect:
         customer["scheduled_change"] = effect["scheduled_change"]
     confirmation = crm.new_id("ACT")
     s.pending_action = None
     s.completed_actions.append({"action": action, "summary": summary, "confirmation": confirmation})
-    return {"status": "completed", "confirmation_id": confirmation, "summary": summary}
+    t.completed_actions.append({"summary": summary, "confirmation_id": confirmation})
+    result = {"status": "completed", "confirmation_id": confirmation, "summary": summary, "governing_policy": policy}
+    for key in ("refund_amount", "effective_date", "new_tier"):
+        if effect.get(key) is not None:
+            result[key] = effect[key]
+    return result
 
 
 async def escalate_to_human(args: dict, s: SessionState, t: TurnState) -> dict:
+    """Opening a ticket on the customer's behalf needs their consent, like any other action. It is created
+    immediately only when (a) the system escalates (low confidence after clarifying, high risk, outage),
+    (b) the customer asked for a human in this message, or (c) they said yes to an earlier offer."""
+    reason = (args.get("reason") or "").strip() or "Customer needs a specialist"
+    pending = s.pending_action or {}
+    accepted_offer = pending.get("action") == "escalate" and pending.get("proposed_in_run") != t.run_id and (
+        t.confirmed_by_code or guardrails.contains_affirmation(t.user_message))
+    if not (args.get("_system") or guardrails.asks_for_human(t.user_message) or accepted_offer):
+        summary = f"Open a ticket for a human specialist about: {reason[:120]}"
+        s.pending_action = {"action": "escalate", "target_tier": None, "summary": summary, "reason": reason,
+                            "proposed_in_run": t.run_id}
+        t.proposals.append({"summary": summary})
+        return {"status": "confirmation_required", "proposal": summary,
+                "instruction": "Offer this to the customer and ask if they want it. Do not say a ticket exists."}
     await _simulated_latency()
     ticket = crm.new_id("ESC")
     s.tickets.append(ticket)
+    if pending.get("action") == "escalate":
+        s.pending_action = None
     t.escalated = True
-    return {"ticket_id": ticket, "queue": "billing" if "bill" in (args.get("reason") or "").lower() else "support",
+    return {"status": "created", "ticket_id": ticket,
+            "queue": "billing" if any(w in reason.lower() for w in ("bill", "charge", "refund")) else "support",
             "expected_response": "within 1 business day by email"}
 
 
@@ -198,8 +301,13 @@ TOOLS: dict[str, Tool] = {t.name: t for t in [
          "Get the verified customer's subscription tier, billing cycle, contract status, last charge and renewal date.",
          {"type": "object", "properties": {}},
          get_account, "Checking subscription & contract"),
+    Tool("get_billing_history",
+         "List the verified customer's charges (date, amount, id) for the last 12 months. Call it before discussing "
+         "any specific charge, order or invoice the customer mentions.",
+         {"type": "object", "properties": {}},
+         get_billing_history, "Checking billing history"),
     Tool("search_policies",
-         "Search Orbitly support policies and product guides. Results are filtered to the customer's tier once their "
+         "Search support policies and product guides. Results are filtered to the customer's tier once their "
          "account is loaded. Use for ANY question about rules, limits, refunds, billing, plans, security or features.",
          {"type": "object", "properties": {"query": {"type": "string", "description": "a focused search query"}},
           "required": ["query"]},
@@ -208,23 +316,34 @@ TOOLS: dict[str, Tool] = {t.name: t for t in [
          "Propose or execute an account action. First call (without confirm) returns a proposal to show the customer; "
          "call again with confirm=true only after the customer explicitly agrees in a later message.",
          {"type": "object", "properties": {
-             "action": {"type": "string", "enum": ["refund_last_charge", "change_plan", "cancel_subscription"]},
+             "action": {"type": "string", "enum": ["refund_last_charge", "change_plan", "cancel_subscription",
+                                                   "reactivate_subscription"]},
              "target_tier": {"type": "string", "enum": ["free", "pro", "enterprise"],
                              "description": "only for change_plan"},
              "confirm": {"type": "boolean"}},
           "required": ["action"]},
          execute_action, "Executing account action"),
     Tool("escalate_to_human",
-         "Hand the conversation to a human agent with a short summary. Use when the customer asks for a human, when "
-         "policies do not cover the question, or when an action is not possible through support.",
+         "Offer or open a ticket for a human agent with a short summary. If the customer did not ask for a human, "
+         "this returns a proposal to offer them; the ticket is created only after they agree.",
          {"type": "object", "properties": {"reason": {"type": "string"}, "summary": {"type": "string"}},
           "required": ["reason", "summary"]},
          escalate_to_human, "Escalating to a human agent"),
 ]}
 
 
-def tool_schemas() -> list[dict]:
-    return [t.schema() for t in TOOLS.values()]
+def tool_schemas(s: SessionState | None = None, message: str = "") -> list[dict]:
+    """Tools offered to the model this step. Identity and account are cached in session state, so once they
+    are known the model is not offered verify_identity / get_account again (saves an LLM step per turn),
+    unless the customer gives a different email (switching accounts)."""
+    hide: set[str] = set()
+    if s and s.verified_customer_id:
+        emails = {e.lower() for e in guardrails.EMAIL_ANY_RE.findall(message or "")}
+        if not emails or emails == {s.verified_email}:
+            hide.add("verify_identity")
+        if s.account_loaded:
+            hide.add("get_account")
+    return [t.schema() for t in TOOLS.values() if t.name not in hide]
 
 
 async def run_tool(name: str, args: dict, s: SessionState, t: TurnState) -> tuple[str, dict, int]:

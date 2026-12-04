@@ -28,10 +28,10 @@ export interface UIMessage {
 const uid = () => Math.random().toString(36).slice(2, 10);
 
 function getSessionId(): string {
-  let id = localStorage.getItem("orbitly_session");
+  let id = localStorage.getItem("support_session");
   if (!id) {
     id = `sess_${crypto.randomUUID().replace(/-/g, "").slice(0, 20)}`;
-    localStorage.setItem("orbitly_session", id);
+    localStorage.setItem("support_session", id);
   }
   return id;
 }
@@ -254,7 +254,7 @@ export default function SupportApp() {
     speakerRef.current?.stop();
     runRef.current?.controller.abort();
     await api.resetSession(sessionId).catch(() => {});
-    localStorage.removeItem("orbitly_session");
+    localStorage.removeItem("support_session");
     const id = getSessionId();
     setSessionId(id);
     setMessages([]);
@@ -274,7 +274,7 @@ export default function SupportApp() {
       <main className="chat">
         <header className="chat-header">
           <div>
-            <h1>Orbitly Support</h1>
+            <h1>Customer Support</h1>
             <p className="sub">
               {session?.verified_customer_id ? (
                 <>

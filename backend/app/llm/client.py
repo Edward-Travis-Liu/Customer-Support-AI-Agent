@@ -16,7 +16,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import random
+import re
 import time
 from dataclasses import dataclass, field
 
@@ -25,6 +27,8 @@ import httpx
 from app import chaos
 from app.config import get_settings
 from app.llm.pricing import estimate_cost
+
+log = logging.getLogger("support_agent.llm")
 
 
 class LLMError(Exception):
@@ -51,6 +55,22 @@ class BadRequest(LLMError):
     retryable = False
 
 
+def _retry_after(headers) -> float | None:
+    """Seconds to wait from Retry-After, else Groq's x-ratelimit-reset-* headers (e.g. "2.5s", "1m3.2s")."""
+    for name in ("retry-after", "x-ratelimit-reset-requests", "x-ratelimit-reset-tokens"):
+        raw = headers.get(name)
+        if not raw:
+            continue
+        try:
+            return float(raw)
+        except ValueError:
+            m = re.fullmatch(r"(?:(\d+)m)?([\d.]+)(ms|s)", raw.strip())
+            if m:
+                secs = float(m.group(2)) / (1000 if m.group(3) == "ms" else 1)
+                return secs + 60 * int(m.group(1) or 0)
+    return None
+
+
 class LLMUnavailable(Exception):
     def __init__(self, attempts: list[dict]):
         super().__init__("all LLM providers failed")
@@ -63,8 +83,7 @@ class Provider:
     base_url: str
     api_key: str
     models: dict[str, str]          # purpose -> model id ("main", "fast")
-    failures: int = 0
-    open_until: float = 0.0
+    extra_body: dict = field(default_factory=dict)   # provider-specific request fields
 
     @property
     def configured(self) -> bool:
@@ -96,46 +115,98 @@ class LLMClient:
         s = get_settings()
         self.settings = s
         self.providers = providers or [
-            Provider("groq", s.groq_base_url, s.groq_api_key, {"main": s.groq_model, "fast": s.groq_fast_model}),
+            Provider("groq", s.groq_base_url, s.groq_api_key, {"main": s.groq_model, "fast": s.groq_fast_model},
+                     {"reasoning_effort": s.groq_reasoning_effort} if s.groq_reasoning_effort else {}),
             Provider("gemini", s.gemini_base_url, s.gemini_api_key, {"main": s.gemini_model, "fast": s.gemini_model}),
         ]
         self.http = httpx.AsyncClient(transport=transport, timeout=None)
+        self.breakers: dict[str, tuple[int, float]] = {}   # "provider:model" -> (consecutive failures, open until)
+
+    def targets(self, purpose: str) -> list[tuple[Provider, str]]:
+        """Ordered (provider, model) failover chain for a purpose.
+
+        Groq rate limits are per model, so the other Groq model is a real fallback with its own quota:
+          main: groq main -> gemini (if configured) -> groq fast (smaller model, still tool-capable)
+          fast: groq fast -> gemini (if configured) -> groq main
+        """
+        other = {"main": "fast", "fast": "main"}[purpose]
+        chain: list[tuple[Provider, str]] = []
+        for provider in self.providers:
+            if provider.configured:
+                chain.append((provider, provider.models[purpose]))
+        for provider in self.providers:
+            alt = provider.models.get(other)
+            if provider.configured and alt and (provider, alt) not in chain:
+                chain.append((provider, alt))
+        return chain
+
+    def is_open(self, provider: Provider, model: str) -> bool:
+        return self.breakers.get(f"{provider.name}:{model}", (0, 0.0))[1] > time.monotonic()
+
+    def _record(self, provider: Provider, model: str, ok: bool):
+        key = f"{provider.name}:{model}"
+        failures, open_until = self.breakers.get(key, (0, 0.0))
+        if ok:
+            self.breakers[key] = (0, 0.0)
+            return
+        failures += 1
+        if failures >= self.settings.breaker_threshold:
+            open_until = time.monotonic() + self.settings.breaker_cooldown_s
+            log.warning("circuit opened for %s for %.0fs", key, self.settings.breaker_cooldown_s)
+        self.breakers[key] = (failures, open_until)
 
     async def chat(self, messages: list[dict], *, purpose: str = "main", tools: list[dict] | None = None,
-                   json_mode: bool = False, temperature: float = 0.1, max_tokens: int = 700) -> LLMResult:
+                   json_mode: bool = False, temperature: float = 0.1, max_tokens: int = 1500) -> LLMResult:
         attempts: list[dict] = []
-        chain = [p for p in self.providers if p.configured]
-        if not chain:
+        targets = self.targets(purpose)
+        live = list(targets)
+        if not live:
+            log.error("no LLM provider configured: set GROQ_API_KEY and/or GEMINI_API_KEY in backend/.env")
             raise LLMUnavailable([{"provider": "-", "status": "error", "error": "no LLM provider configured"}])
-        for provider in chain:
-            if provider.open_until > time.monotonic():
-                attempts.append({"provider": provider.name, "status": "skipped", "error": "circuit open"})
-                continue
-            for attempt in range(self.settings.llm_max_retries + 1):
+        # Round-based failover: each round tries every healthy (provider, model) target once, in order, so a
+        # 429 moves to the next target immediately instead of hammering the one that just refused. Targets
+        # that failed with a retryable error (429, timeout, 5xx) are retried next round after a backoff that
+        # honours Retry-After (capped). Non-retryable failures (400/401/404) drop the target for this call.
+        for rnd in range(self.settings.llm_max_retries + 1):
+            waits: list[float] = []
+            for provider, model in list(live):
+                if self.is_open(provider, model):
+                    attempts.append({"provider": provider.name, "model": model, "status": "skipped",
+                                     "error": "circuit open"})
+                    live.remove((provider, model))
+                    continue
                 started = time.perf_counter()
                 try:
-                    result = await self._call(provider, provider.models[purpose], messages, tools, json_mode,
-                                              temperature, max_tokens)
-                    provider.failures = 0
-                    attempts.append({"provider": provider.name, "status": "ok",
+                    chaos.maybe_fail_llm(provider.name, primary=(provider, model) == targets[0])  # demo fault injection
+                    result = await self._call(provider, model, messages, tools, json_mode, temperature, max_tokens)
+                    self._record(provider, model, ok=True)
+                    attempts.append({"provider": provider.name, "model": model, "status": "ok",
                                      "latency_ms": int((time.perf_counter() - started) * 1000)})
                     result.attempts = attempts
                     return result
                 except LLMError as e:
-                    attempts.append({"provider": provider.name, "status": type(e).__name__, "error": str(e)[:200],
-                                     "latency_ms": int((time.perf_counter() - started) * 1000)})
-                    provider.failures += 1
-                    if provider.failures >= self.settings.breaker_threshold:
-                        provider.open_until = time.monotonic() + self.settings.breaker_cooldown_s
-                    if not e.retryable or attempt == self.settings.llm_max_retries or provider.open_until > time.monotonic():
-                        break
-                    delay = min(getattr(e, "retry_after", None) or (0.5 * 2 ** attempt), 4.0)
-                    await asyncio.sleep(delay + random.uniform(0, 0.25))
+                    if str(e).startswith("[chaos]"):
+                        log.info("chaos: %s", e)
+                    log.warning("LLM call failed: %s/%s round=%d %s: %s", provider.name, model, rnd + 1,
+                                type(e).__name__, e)
+                    attempts.append({"provider": provider.name, "model": model, "status": type(e).__name__,
+                                     "error": str(e)[:300], "latency_ms": int((time.perf_counter() - started) * 1000)})
+                    self._record(provider, model, ok=False)
+                    if e.retryable:
+                        waits.append(getattr(e, "retry_after", None) or 0.0)
+                    else:
+                        live.remove((provider, model))
+            if not live or not waits or rnd == self.settings.llm_max_retries:
+                break
+            delay = min(max(max(waits), 0.75 * 2 ** rnd), self.settings.llm_max_backoff_s)
+            log.info("all LLM targets busy, backing off %.1fs (round %d)", delay, rnd + 1)
+            await asyncio.sleep(delay + random.uniform(0, 0.25))
+        log.error("all LLM targets failed: %s", attempts)
         raise LLMUnavailable(attempts)
 
     async def _call(self, provider: Provider, model: str, messages, tools, json_mode, temperature, max_tokens) -> LLMResult:
-        chaos.maybe_fail_llm(provider.name)   # fault injection for demos and tests; no-op unless enabled
-        body: dict = {"model": model, "messages": messages, "temperature": temperature, "max_tokens": max_tokens}
+        body: dict = {"model": model, "messages": messages, "temperature": temperature, "max_tokens": max_tokens,
+                      **provider.extra_body}
         if tools:
             body["tools"] = tools
             body["tool_choice"] = "auto"
@@ -153,14 +224,16 @@ class LLMClient:
         except httpx.HTTPError as e:
             raise ProviderError(f"{provider.name} network error: {e}") from e
         if resp.status_code == 429:
-            ra = resp.headers.get("retry-after")
-            raise RateLimited(f"{provider.name} rate limited", float(ra) if ra and ra.replace(".", "").isdigit() else None)
+            raise RateLimited(f"{provider.name}/{model} rate limited: {resp.text[:200]}", _retry_after(resp.headers))
         if resp.status_code >= 500:
-            raise ProviderError(f"{provider.name} HTTP {resp.status_code}")
+            raise ProviderError(f"{provider.name} HTTP {resp.status_code}: {resp.text[:300]}")
         if resp.status_code >= 400:
             raise BadRequest(f"{provider.name} HTTP {resp.status_code}: {resp.text[:300]}")
-        data = resp.json()
-        msg = data["choices"][0]["message"]
+        try:
+            data = resp.json()
+            msg = data["choices"][0]["message"]
+        except (ValueError, KeyError, IndexError) as e:
+            raise ProviderError(f"{provider.name} returned an unexpected body: {resp.text[:300]}") from e
         usage = data.get("usage") or {}
         tool_calls = []
         for tc in msg.get("tool_calls") or []:

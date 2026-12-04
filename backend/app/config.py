@@ -11,23 +11,27 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=BASE_DIR / ".env", extra="ignore")
 
     database_url: str = "postgresql://postgres:postgres@localhost:5432/support"
+    db_max_idle_s: float = 60.0        # recycle idle connections before Neon/proxies drop them
     cors_origins: str = "http://localhost:3000"
 
     # LLM providers (both expose OpenAI-compatible chat completions APIs)
     groq_api_key: str = ""
     groq_base_url: str = "https://api.groq.com/openai/v1"
-    groq_model: str = "llama-3.3-70b-versatile"
-    groq_fast_model: str = "llama-3.1-8b-instant"
+    # Groq retired the Llama 3.x models on 2026-08-16; GPT-OSS is its recommended replacement.
+    groq_model: str = "openai/gpt-oss-120b"
+    groq_fast_model: str = "openai/gpt-oss-20b"
+    groq_reasoning_effort: str = "low"     # GPT-OSS is a reasoning model; "low" keeps latency and tokens down
     groq_stt_model: str = "whisper-large-v3-turbo"
 
     gemini_api_key: str = ""
     gemini_base_url: str = "https://generativelanguage.googleapis.com/v1beta/openai"
-    gemini_model: str = "gemini-2.5-flash"
+    gemini_model: str = "gemini-3.8-flash"   # 2.5 models were retired on 2026-12-01
 
     llm_timeout_s: float = 20.0
     llm_max_retries: int = 2           # retries per provider before failing over
     breaker_threshold: int = 3         # consecutive failures that open a provider's circuit
     breaker_cooldown_s: float = 30.0
+    llm_max_backoff_s: float = 8.0     # cap for Retry-After / exponential backoff between failover rounds
 
     # RAG
     embed_model: str = "BAAI/bge-small-en-v1.5"

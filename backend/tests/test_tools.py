@@ -7,8 +7,8 @@ from app.agent.tools import run_tool
 pytestmark = pytest.mark.asyncio(loop_scope="session")
 
 
-def turn(run="run_a"):
-    return TurnState(run_id=run, user_message="test")
+def turn(run="run_a", msg="test"):
+    return TurnState(run_id=run, user_message=msg)
 
 
 async def verified(email, pin):
@@ -40,10 +40,14 @@ async def test_action_is_two_phase_and_cannot_self_confirm():
     # Same run, confirm=true: still only a proposal (the customer has not had a chance to answer).
     _, r2, _ = await run_tool("execute_action", {"action": "refund_last_charge", "confirm": True}, s, turn("run_1"))
     assert r2["status"] == "confirmation_required"
+    # Next turn, but the customer did not say yes: the model's confirm=true is not enough.
+    _, r_no, _ = await run_tool("execute_action", {"action": "refund_last_charge", "confirm": True}, s,
+                                turn("run_2", "no, just that $20 order"))
+    assert r_no["status"] == "confirmation_required"
     # Next turn, after the customer said yes.
-    _, r3, _ = await run_tool("execute_action", {"action": "refund_last_charge", "confirm": True}, s, turn("run_2"))
+    _, r3, _ = await run_tool("execute_action", {"action": "refund_last_charge", "confirm": True}, s, turn("run_3", "yes"))
     assert r3["status"] == "completed" and r3["confirmation_id"].startswith("ACT-")
-    status, r4, _ = await run_tool("execute_action", {"action": "refund_last_charge"}, s, turn("run_3"))
+    status, r4, _ = await run_tool("execute_action", {"action": "refund_last_charge"}, s, turn("run_4"))
     assert status == "refused" and "already been refunded" in r4["reason"]
 
 

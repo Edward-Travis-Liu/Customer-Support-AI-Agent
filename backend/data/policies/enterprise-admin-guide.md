@@ -14,7 +14,7 @@ In Admin > Security > SSO, upload your identity provider metadata XML or enter t
 
 ## SCIM provisioning
 
-Enable SCIM in Admin > Security > Provisioning and copy the SCIM token into your identity provider. Users removed in the identity provider are deactivated in Orbitly within 15 minutes, and their seats are released.
+Enable SCIM in Admin > Security > Provisioning and copy the SCIM token into your identity provider. Users removed in the identity provider are deactivated in the product within 15 minutes, and their seats are released.
 
 ## Managing seats
 

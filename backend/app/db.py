@@ -1,4 +1,5 @@
 """Postgres access: pgvector chunks, sessions, messages and run traces live in one database."""
+import logging
 from contextlib import asynccontextmanager
 
 from pgvector.psycopg import register_vector_async
@@ -59,6 +60,7 @@ CREATE TABLE IF NOT EXISTS runs (
 CREATE INDEX IF NOT EXISTS runs_session_idx ON runs (session_id, created_at);
 """
 
+log = logging.getLogger("support_agent.db")
 _pool: AsyncConnectionPool | None = None
 
 
@@ -76,7 +78,12 @@ async def init_pool() -> AsyncConnectionPool:
             await conn.execute(SCHEMA.format(dim=s.embed_dim))
         _pool = AsyncConnectionPool(
             s.database_url, min_size=1, max_size=5, open=False, configure=_configure,
-            kwargs={"row_factory": dict_row, "autocommit": True},
+            # Serverless Postgres (Neon) closes idle SSL connections. Check each connection before handing
+            # it out, recycle idle ones early, and use TCP keepalives so dead sockets are detected.
+            check=AsyncConnectionPool.check_connection,
+            max_idle=s.db_max_idle_s, max_lifetime=15 * 60, reconnect_timeout=30,
+            kwargs={"row_factory": dict_row, "autocommit": True, "keepalives": 1,
+                    "keepalives_idle": 30, "keepalives_interval": 10, "keepalives_count": 3},
         )
         await _pool.open()
     return _pool
@@ -91,6 +98,23 @@ async def close_pool():
 
 @asynccontextmanager
 async def connection():
+    """Yield a pooled connection. If the server dropped the connection between the health check and the
+    first statement (rare), the error surfaces here; callers in this app are short and idempotent, so the
+    pool's check= on the next checkout is enough and we do not retry statements blindly."""
     pool = await init_pool()
     async with pool.connection() as conn:
         yield conn
+
+
+async def fetch(sql: str, params=None, *, one: bool = False, retries: int = 1):
+    """Run a read query, retrying once on a dropped connection (OperationalError)."""
+    import psycopg
+    for attempt in range(retries + 1):
+        try:
+            async with connection() as conn:
+                cur = await conn.execute(sql, params)
+                return await (cur.fetchone() if one else cur.fetchall())
+        except psycopg.OperationalError:
+            if attempt == retries:
+                raise
+            log.warning("database connection dropped, retrying once")

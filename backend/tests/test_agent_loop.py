@@ -36,7 +36,7 @@ def cite_first_result(body):
 async def test_multi_step_tool_chain_then_grounded_answer():
     fake = FakeLLM(plan=[
         completion(tool_calls=[("verify_identity", {"email": "alice@example.com", "pin": "1234"})]),
-        completion(tool_calls=[("get_account", {})]),
+        # no get_account step: code loads the account right after verification
         completion(tool_calls=[("search_policies", {"query": "pro monthly refund"})]),
         cite_first_result,
     ])
@@ -48,7 +48,7 @@ async def test_multi_step_tool_chain_then_grounded_answer():
     assert answer["session"]["tier"] == "pro"
     # PIN is masked in the step stream and traces.
     assert "1234" not in str([d for e, d in events if e in ("step", "trace") and d.get("kind") != "llm"])
-    assert events[-1][0] == "done" and events[-1][1]["totals"]["llm_calls"] >= 5
+    assert events[-1][0] == "done" and events[-1][1]["totals"]["llm_calls"] >= 4
 
 
 async def test_answer_without_sources_forces_retrieval():
@@ -92,7 +92,7 @@ async def test_injection_blocked_by_regex_before_any_llm_call():
 
 
 async def test_primary_provider_down_fails_over():
-    fake = FakeLLM(plan=[completion("Hi! How can I help with your Orbitly account?")],
+    fake = FakeLLM(plan=[completion("Hi! How can I help with your account?")],
                    classify={"in_scope": True, "requires_policy": False, "intent": "greeting", "injection": False})
     answer, steps, _, _ = await run(fake, "hello", modes=["llm_primary_down"])
     assert answer["outcome"] == "answered"
@@ -119,3 +119,145 @@ async def test_memory_carries_across_turns_and_modes():
     assert answer["session"]["tier"] == "pro"
     system_prompt = fake2.calls[1][1]["messages"][0]["content"]
     assert "verified as Erin Park" in system_prompt
+
+
+async def test_credentials_only_turn_skips_classifier_retrieval_and_grounding():
+    # Even if an LLM classifier would (wrongly) demand grounding, a credentials-only message takes the
+    # deterministic fast path: verify -> load account -> plain confirmation, no forced search, no escalation.
+    fake = FakeLLM(plan=[
+        completion(tool_calls=[("verify_identity", {"email": "alice@example.com", "pin": "1234"})]),
+        completion(tool_calls=[("get_account", {})]),
+        completion("Thanks Alice, you're verified on the Pro plan. How can I help today?"),
+    ], classify={"in_scope": True, "requires_policy": True, "intent": "wrong", "injection": False})
+    answer, steps, _, _ = await run(fake, "alice@example.com 1234")
+    assert answer["outcome"] == "answered" and "verified" in answer["text"]
+    assert not any(s.get("tool") == "search_policies" for s in steps)
+    assert not any("forcing policy search" in s["detail"] for s in steps)
+    assert all("routing classifier" not in c[1]["messages"][0]["content"] for c in fake.calls)
+
+
+async def test_unparseable_classifier_output_falls_back_without_crashing():
+    # Fallback fails closed on grounding for a real question, so the loop forces a search first.
+    fake = FakeLLM(plan=[completion("Workspaces are great."), cite_first_result], classify="not json at all")
+    answer, steps, _, _ = await run(fake, "hello there, quick question about my workspace")
+    guard = [s for s in steps if s["key"] == "guard"][-1]
+    assert guard["status"] == "done" and "classifier unavailable" in guard["detail"]
+
+
+
+async def _propose_downgrade(sid=None):
+    fake = FakeLLM(plan=[
+        completion(tool_calls=[("verify_identity", {"email": "alice@example.com", "pin": "1234"})]),
+        completion(tool_calls=[("get_account", {})]),
+        completion(tool_calls=[("execute_action", {"action": "change_plan", "target_tier": "free"})]),
+        completion("I can downgrade you to Free at the end of your billing period. Shall I go ahead?"),
+    ], classify={"in_scope": True, "requires_policy": False, "intent": "plan_change", "injection": False})
+    return await run(fake, "alice@example.com 1234 please downgrade me to free", session_id=sid)
+
+
+async def test_confirmed_action_reply_is_not_escalated():
+    _, _, _, sid = await _propose_downgrade()
+    # The model's wording uses a date from the account (an earlier turn). Even with a hostile verifier,
+    # a turn whose action actually executed is never escalated: it falls back to the tool's own result.
+    fake = FakeLLM(plan=[
+        completion(tool_calls=[("execute_action", {"action": "change_plan", "target_tier": "free", "confirm": True})]),
+        completion("Done! You'll move to Free at the end of your billing period."),
+    ], verify={"supported": False, "unsupported_claims": ["date"]})
+    answer, steps, _, _ = await run(fake, "sure", session_id=sid)
+    assert answer["outcome"] == "answered" and "ESC-" not in answer["text"]
+    done = next(s for s in steps if s.get("tool") == "execute_action" and s["status"] == "done")
+    assert done["detail"].startswith("done: ACT-")
+    assert "confirmation ACT-" in answer["text"]
+
+
+async def test_action_executed_then_failed_grounding_confirms_instead_of_escalating():
+    _, _, _, sid = await _propose_downgrade()
+    fake = FakeLLM(plan=[
+        completion(tool_calls=[("execute_action", {"action": "change_plan", "target_tier": "free", "confirm": True})]),
+        completion(tool_calls=[("search_policies", {"query": "downgrade to free"})]),
+        cite_first_result,
+    ], verify={"supported": False, "unsupported_claims": ["something"]})
+    # Not a bare "yes" (it asks something too), so this goes through the LLM loop rather than the fast path.
+    answer, steps, _, _ = await run(fake, "yes do it, and which policy covers this?", session_id=sid)
+    assert answer["outcome"] == "answered"
+    assert "ESC-" not in answer["text"] and "confirmation ACT-" in answer["text"]
+    assert "Downgrade to Free" in answer["text"]
+    # The reply is built from the action result in code: no drafting or verifier LLM call after the action.
+    assert not any("grounding" in c[1]["messages"][0]["content"] for c in fake.calls)
+
+
+async def test_typo_plan_change_is_not_escalated():
+    """Exact input from manual testing: the model goes straight to execute_action without searching."""
+    fake = FakeLLM(plan=[
+        completion(tool_calls=[("verify_identity", {"email": "alice@example.com", "pin": "1234"})]),
+        completion(tool_calls=[("get_account", {})]),
+        completion(tool_calls=[("execute_action", {"action": "change_plan", "target_tier": "free"})]),
+        completion("I can downgrade you to Free at the end of your billing period. Shall I go ahead?"),
+    ], classify={"in_scope": True, "requires_policy": True, "intent": "plan_change", "injection": False})
+    answer, steps, _, _ = await run(fake, "i want change my plantofree alice@example.com 1234")
+    assert answer["outcome"] == "answered" and "ESC-" not in answer["text"]
+    assert not any("forcing policy search" in s["detail"] for s in steps)    # the action consulted policy itself
+    proposal = [s for s in steps if s.get("tool") == "execute_action"][-1]
+    assert proposal["status"] == "done" and "proposed: Downgrade to Free" in proposal["detail"]
+    # The proposal reply is built in code and cites the governing policy the action looked up itself.
+    assert "[plan-changes#" in answer["text"] and answer["citations"]
+
+
+async def test_proposal_with_failed_wording_check_restates_proposal():
+    fake = FakeLLM(plan=[
+        completion(tool_calls=[("verify_identity", {"email": "alice@example.com", "pin": "1234"})]),
+        completion(tool_calls=[("get_account", {})]),
+        completion(tool_calls=[("execute_action", {"action": "change_plan", "target_tier": "free"})]),
+        completion("Sure, downgrading gives you a full refund today."),
+        completion("Sure, downgrading gives you a full refund today."),
+    ], classify={"in_scope": True, "requires_policy": True, "intent": "plan_change", "injection": False},
+       verify={"supported": False, "unsupported_claims": ["full refund today"]})
+    answer, _, _, _ = await run(fake, "i want change my plantofree alice@example.com 1234")
+    assert answer["outcome"] == "answered" and "ESC-" not in answer["text"]
+    assert answer["text"].startswith("I can do this for you: downgrade to Free")
+
+
+
+UNCLEAR = {"in_scope": True, "requires_policy": True, "intent": "unclear", "clear": False, "injection": False}
+
+
+async def test_unclear_request_asks_once_then_escalates():
+    fake = FakeLLM(plan=[], classify=UNCLEAR)
+    first, _, _, sid = await run(fake, "the thing with the stuff isnt right??")
+    assert first["outcome"] == "clarify" and first["text"].startswith("Sorry, I didn't quite catch that")
+    assert first["session"]["clarification_pending"] is True
+    assert all("routing classifier" in c[1]["messages"][0]["content"] for c in fake.calls)   # no planning calls
+    second, _, _, _ = await run(FakeLLM(plan=[], classify=UNCLEAR), "the stuff thing", session_id=sid)
+    assert second["outcome"] == "escalated" and "ESC-" in second["text"]
+
+
+async def test_low_retrieval_confidence_clarifies_then_escalates(monkeypatch):
+    from app.config import get_settings
+    monkeypatch.setattr(get_settings(), "retrieval_min_similarity", 0.99)
+    policy_q = {"in_scope": True, "requires_policy": True, "intent": "discounts", "injection": False}
+
+    def turn_script():
+        return FakeLLM(plan=[completion(tool_calls=[("search_policies", {"query": "student discount"})]),
+                             completion("I couldn't find that in our policies.")], classify=policy_q)
+
+    first, steps, _, sid = await run(turn_script(), "do u do studnt discounts")
+    assert first["outcome"] == "clarify" and "question about discounts" in first["text"]
+    assert any(s["key"] == "clarify" and s["status"] == "done" for s in steps)
+    second, _, _, _ = await run(turn_script(), "student discount for uni", session_id=sid)
+    assert second["outcome"] == "escalated"
+
+
+async def test_clear_answer_after_clarifying_resets_the_flag():
+    fake = FakeLLM(plan=[], classify=UNCLEAR)
+    _, _, _, sid = await run(fake, "hmm the thing")
+    fake2 = FakeLLM(plan=[completion(tool_calls=[("search_policies", {"query": "refund"})]), cite_first_result])
+    answer, _, _, _ = await run(fake2, "I meant: what is your refund policy?", session_id=sid)
+    assert answer["outcome"] == "answered" and answer["session"]["clarification_pending"] is False
+
+
+async def test_high_risk_goes_straight_to_a_human():
+    fake = FakeLLM(plan=[], classify={"in_scope": True, "requires_policy": False, "intent": "account_compromise",
+                                      "clear": True, "high_risk": True, "injection": False})
+    answer, _, _, _ = await run(fake, "someone logged into my account from another country")
+    assert answer["outcome"] == "escalated"
+    assert all("routing classifier" in c[1]["messages"][0]["content"] for c in fake.calls)
