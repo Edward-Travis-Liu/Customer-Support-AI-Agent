@@ -1,0 +1,21 @@
+# Local development: Postgres + pgvector and the API. Run the frontend with `npm run dev` in ./frontend.
+services:
+  db:
+    image: pgvector/pgvector:pg16
+    environment:
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: support
+    ports: ["5432:5432"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 2s
+      retries: 20
+  api:
+    build: ./backend
+    env_file: ./backend/.env
+    environment:
+      DATABASE_URL: postgresql://postgres:postgres@db:5432/support
+    ports: ["8000:8000"]
+    depends_on:
+      db:
+        condition: service_healthy

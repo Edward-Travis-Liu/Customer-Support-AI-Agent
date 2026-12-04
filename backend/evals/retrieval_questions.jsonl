@@ -1,0 +1,24 @@
+{"q": "Can I get my money back for my monthly Pro plan? I paid last week.", "contains": "within 14 days of the charge date", "tiers": ["pro"]}
+{"q": "I paid for a year of Pro three weeks ago, is a refund possible?", "contains": "prorated refund within 30 days", "tiers": ["pro"]}
+{"q": "How do Enterprise customers get refunds or credits?", "contains": "handled by the customer's account manager", "tiers": ["enterprise"]}
+{"q": "I was charged twice this month", "contains": "duplicate charge is always refunded", "tiers": null}
+{"q": "If I downgrade to Free do I get money back for the rest of the month?", "contains": "no partial refund is issued", "tiers": ["pro"]}
+{"q": "How do I move my team from Pro to Enterprise?", "contains": "requires a signed contract", "tiers": ["pro"]}
+{"q": "My card failed, what happens to my account?", "contains": "retries the card on days 3, 5 and 7", "tiers": null}
+{"q": "Can I pay for Pro by bank transfer?", "contains": "Bank transfer is not available for Pro", "tiers": ["pro"]}
+{"q": "What uptime do you guarantee and what if you miss it?", "contains": "10% service credit", "tiers": ["enterprise"]}
+{"q": "How fast do you respond to a Sev 1 outage?", "contains": "response within 1 hour, 24/7", "tiers": ["enterprise"]}
+{"q": "How do I export all my data?", "contains": "Settings > Workspace > Export", "tiers": null}
+{"q": "If I delete my account can I change my mind?", "contains": "request can be cancelled during those 30 days", "tiers": null}
+{"q": "Can you reset my password for me?", "contains": "Support never resets passwords directly", "tiers": null}
+{"q": "I lost my phone with my 2FA app", "contains": "use a backup code", "tiers": null}
+{"q": "Do you support SAML SSO with Okta?", "contains": "Okta, Microsoft Entra ID and Google Workspace", "tiers": ["enterprise"]}
+{"q": "How many automation rules can a Pro workspace have?", "contains": "up to 50 automation rules", "tiers": ["pro"]}
+{"q": "What's the API rate limit on Pro?", "contains": "100 requests per minute on Pro", "tiers": ["pro"]}
+{"q": "How many projects can I have on the free plan?", "contains": "up to 3 active projects", "tiers": ["free"]}
+{"q": "What happens to my data when I cancel Pro?", "contains": "Data is never deleted because of a cancellation", "tiers": ["pro"]}
+{"q": "How long do deleted tasks stay in the trash on Enterprise?", "contains": "90 days on Enterprise", "tiers": ["enterprise"]}
+{"q": "Can I cancel our enterprise contract early?", "contains": "notice period in the signed contract", "tiers": ["enterprise"]}
+{"q": "When are users removed in Okta deactivated in Orbitly?", "contains": "within 15 minutes", "tiers": ["enterprise"]}
+{"q": "What are your support hours for Pro customers?", "contains": "08:00 to 20:00 UTC", "tiers": ["pro"]}
+{"q": "Can I add my VAT ID to invoices?", "contains": "VAT or tax ID", "tiers": null}

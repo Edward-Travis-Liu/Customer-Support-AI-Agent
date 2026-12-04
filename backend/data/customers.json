@@ -1,0 +1,22 @@
+[
+  {"customer_id": "cus_alice", "name": "Alice Moreno", "email": "alice@example.com", "pin": "1234",
+   "tier": "pro", "billing": "monthly", "contract_status": "active", "seats": 8,
+   "last_charge": {"amount": 96.0, "currency": "USD", "days_ago": 5}, "renews_in_days": 25},
+  {"customer_id": "cus_bob", "name": "Bob Chen", "email": "bob@example.com", "pin": "2345",
+   "tier": "free", "billing": null, "contract_status": "active", "seats": 3,
+   "last_charge": null, "renews_in_days": null},
+  {"customer_id": "cus_carol", "name": "Carol Okafor", "email": "carol@example.com", "pin": "3456",
+   "tier": "enterprise", "billing": "annual", "contract_status": "active", "seats": 250,
+   "last_charge": {"amount": 48000.0, "currency": "USD", "days_ago": 40}, "renews_in_days": 325,
+   "account_manager": "Priya Shah"},
+  {"customer_id": "cus_dan", "name": "Dan Whitfield", "email": "dan@example.com", "pin": "4567",
+   "tier": "pro", "billing": "monthly", "contract_status": "past_due", "seats": 4,
+   "last_charge": {"amount": 48.0, "currency": "USD", "days_ago": 3}, "renews_in_days": 0,
+   "balance_due": 48.0},
+  {"customer_id": "cus_erin", "name": "Erin Park", "email": "erin@example.com", "pin": "5678",
+   "tier": "pro", "billing": "annual", "contract_status": "active", "seats": 12,
+   "last_charge": {"amount": 1152.0, "currency": "USD", "days_ago": 20}, "renews_in_days": 345},
+  {"customer_id": "cus_frank", "name": "Frank Liu", "email": "frank@example.com", "pin": "6789",
+   "tier": "pro", "billing": "monthly", "contract_status": "expired", "seats": 2,
+   "last_charge": {"amount": 24.0, "currency": "USD", "days_ago": 45}, "renews_in_days": null}
+]
