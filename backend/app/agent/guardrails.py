@@ -405,3 +405,23 @@ async def verify_grounding(llm: LLMClient, answer: str, evidence: list[dict]) ->
         return {"supported": None, "unsupported_claims": []}, result
     return {"supported": bool(data.get("supported", False)),
             "unsupported_claims": [str(c)[:200] for c in data.get("unsupported_claims", [])][:5]}, result
+
+
+# Words that say nothing about *what* a request is about, so they don't count when comparing topics.
+TOPIC_STOP = set("""about after again also another anything because been being could does doing done from have having
+help here into just know learn like looking more need please question really should some something tell than that
+their them then there these they thing this those very want what when where which while with would your yours
+account customer offer ticket human specialist support agent person talk speak open opened confidence unresolved
+outage""".split())
+
+
+def topic_words(text: str) -> set[str]:
+    words = re.findall(r"[a-z]{4,}", (text or "").lower())
+    return {w[:-1] if w.endswith("s") and not w.endswith("ss") else w for w in words} - TOPIC_STOP
+
+
+def same_topic(a: str, b: str) -> bool:
+    """Cheap topic match for de-duplicating tickets: at least half of the shorter request's topic words are shared
+    ("i want to learn about student accounts" ~ "do you offer a student discount?")."""
+    wa, wb = topic_words(a), topic_words(b)
+    return bool(wa and wb) and len(wa & wb) / min(len(wa), len(wb)) >= 0.5

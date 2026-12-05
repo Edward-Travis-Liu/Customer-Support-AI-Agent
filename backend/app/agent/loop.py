@@ -31,7 +31,7 @@ from typing import Awaitable, Callable
 from app import memory
 from app.agent import crm, guardrails, prompts
 from app.agent.state import Phase, SessionState, TurnState
-from app.agent.tools import TOOLS, run_tool, tool_schemas
+from app.agent.tools import TOOLS, find_open_ticket, run_tool, tool_schemas
 from app.config import get_settings
 from app.llm.client import LLMClient, LLMUnavailable
 from app.tracing import Tracer
@@ -62,6 +62,8 @@ def _summarize_tool(name: str, status: str, result: dict) -> str:
     if name == "escalate_to_human":
         if result.get("status") == "verification_required":
             return "ticket held until the customer verifies"
+        if result.get("status") == "already_open":
+            return f"already open: {result['ticket_id']} (no duplicate)"
         return f"ticket {result['ticket_id']}" if result.get("ticket_id") else "offered a human agent (awaiting yes)"
     return status
 
@@ -406,6 +408,14 @@ class AgentRun:
         if guardrails.asks_capabilities(msg):
             self._keep_pending()
             return "capabilities question", prompts.CAPABILITIES_REPLY + self._still_pending()
+        if guardrails.is_closing(msg):
+            self.end_voice = self.mode == "voice"   # "that's all" in voice: say goodbye, then the mic switches off
+            if s.pending_action:
+                # "That's all, bye" with a proposal still open (a "yes" was handled earlier): it's a no.
+                s.pending_action = None
+                self.turn.resolved_pending = True
+                return "customer is done (open proposal dropped)", "No problem, I won't make that change. " + prompts.CLOSING_REPLY
+            return "customer is done", prompts.CLOSING_REPLY
         if s.pending_action:
             return None
         if guardrails.asks_for_code(msg) and not (s.completed_actions or s.tickets) and s.verified_customer_id:
@@ -420,9 +430,6 @@ class AgentRun:
             parts = [f"{a['summary']}: confirmation {a['confirmation']}" for a in s.completed_actions[-3:]]
             parts += [f"escalation ticket {t}" for t in s.tickets[-2:]]
             return "repeated confirmation codes", "Here you go: " + "; ".join(parts) + "."
-        if guardrails.is_closing(msg):
-            self.end_voice = self.mode == "voice"   # "that's all" in voice: say goodbye, then the mic switches off
-            return "customer is done", prompts.CLOSING_REPLY
         last = next((m["content"] for m in reversed(self.history) if m["role"] == "assistant"), "")
         if last.startswith("Done:") and guardrails.is_acknowledgement(msg):
             # "okay, that's fine" / "yes, go" after an action already ran: nothing left to confirm or re-propose.
@@ -496,6 +503,11 @@ class AgentRun:
             self.final_text = self.final_text or self._action_confirmation()
             self.confidence = {"grounded": True, "source": "action result"}
             return Phase.RESPOND
+        if self.turn.requires_policy and not self.turn.searched and "search_policies" in self.turn.failed_tools:
+            # Policy search is down: forcing it again would only burn the step budget, and an answer from the
+            # model's memory is exactly what grounding forbids. Hand over to a human instead.
+            await self.step(f"plan{self.turn.llm_steps}", label, "done", "policy search unavailable → escalating")
+            return Phase.ESCALATE
         if self.turn.requires_policy and not self.turn.searched and not self.turn.escalated:
             # The model tried to answer a policy question from memory. Code forces retrieval first.
             await self.step(f"plan{self.turn.llm_steps}", label, "done", "drafted without sources → forcing policy search")
@@ -538,6 +550,10 @@ class AgentRun:
             await self.run_code_tool("escalate_to_human", {"reason": held["reason"], "summary": held.get("details", ""),
                                                            "_system": True})
             result = json.loads(self.scratch[-1]["content"])
+            if result.get("status") == "already_open":
+                self.final_text = "Thanks, you're verified. " + prompts.ALREADY_OPEN_REPLY.format(ticket=result["ticket_id"])
+                self.outcome = "escalated"
+                return Phase.RESPOND
             if result.get("ticket_id"):
                 self.final_text = (f"Thanks, you're verified. I've opened ticket {result['ticket_id']} for a human "
                                    f"specialist about: {held['details'][:150]}. They'll follow up by email within "
@@ -751,7 +767,9 @@ class AgentRun:
         if pending["action"] == "escalate":
             await self.run_code_tool("escalate_to_human", {"reason": pending.get("reason", ""), "summary": self.message})
             result = json.loads(self.scratch[-1]["content"])
-            if result.get("status") == "created":
+            if result.get("status") == "already_open":
+                self.final_text, self.outcome = prompts.ALREADY_OPEN_REPLY.format(ticket=result["ticket_id"]), "escalated"
+            elif result.get("status") == "created":
                 self.final_text = (f"Done: I've opened ticket {result['ticket_id']} for a human specialist. "
                                    "They'll follow up by email within 1 business day.")
                 self.outcome = "escalated"
@@ -797,6 +815,12 @@ class AgentRun:
             self.final_text, self.outcome = prompts.CANT_DO_REPLY, "answered"
             await self.step("clarify", "Explaining what I can do", "done", "no action available for this request")
             return Phase.RESPOND
+        existing = None if self.session.pending_action else await find_open_ticket(self.session, self.message)
+        if existing:
+            # Same question as an open ticket: point to it instead of clarifying and escalating all over again.
+            self.final_text, self.outcome = prompts.ALREADY_OPEN_REPLY.format(ticket=existing), "escalated"
+            await self.step("clarify", "Checking open tickets", "done", f"already open: {existing}")
+            return Phase.RESPOND
         if not low_retrieval and (self.mode == "voice" or self.session.pending_action):
             # An unclear voice fragment (or an unclear turn while a proposal is open) is not a reason for a
             # ticket: say we didn't catch it, keep the proposal open, and never escalate on unclear speech.
@@ -833,13 +857,18 @@ class AgentRun:
         if status == "ok" and result.get("status") == "verification_required":
             self.final_text = prompts.VERIFY_FOR_TICKET_REPLY.format(why=why)
             await self.step("escalate", "Escalating to a human agent", "done", "waiting for verification to open ticket")
+        elif status == "ok" and result.get("status") == "already_open":
+            self.final_text = prompts.ALREADY_OPEN_REPLY.format(ticket=result["ticket_id"])
+            await self.step("escalate", "Escalating to a human agent", "done", f"already open: {result['ticket_id']}")
         elif status == "ok":
             self.final_text = (f"{why}, so I've passed it to a human specialist (ticket {result['ticket_id']}). "
                                "They'll follow up by email within 1 business day.")
             await self.step("escalate", "Escalating to a human agent", "done", f"ticket {result['ticket_id']}")
         else:
-            self.final_text = ("I couldn't confirm this from our policies and the ticketing system is unavailable right "
-                               "now. Please ask for a human agent at support@example.com and we'll pick it up.")
+            lookup = ("I can't reach our policy system right now" if "search_policies" in self.turn.failed_tools
+                      else "I couldn't confirm this from our policies")
+            self.final_text = (f"{lookup}, and the ticketing system is unavailable too. Please try again in a few "
+                               "minutes, or ask for a human agent at support@example.com and we'll pick it up.")
             await self.step("escalate", "Escalating to a human agent", "failed", "ticketing unavailable")
         self.outcome = "escalated"
         self.confidence = {"retrieval_similarity": round(self.turn.best_similarity, 3), "grounded": False}
@@ -857,7 +886,9 @@ class AgentRun:
             status, result, _ = await run_tool("escalate_to_human", {"reason": "LLM outage", "summary": self.message,
                                                                      "_system": True, "_carry": carry},
                                                self.session, self.turn)
-            if status == "ok":
+            if status == "ok" and result.get("status") == "already_open":
+                ticket = f" and your ticket {result['ticket_id']} is already open so a human can follow up"
+            elif status == "ok":
                 ticket = f" and I've opened ticket {result['ticket_id']} so a human can follow up"
         else:
             ticket = "; if you'd like a human to follow up, send your account email and 4-digit PIN and I'll open a ticket"

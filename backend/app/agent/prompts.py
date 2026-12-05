@@ -86,3 +86,6 @@ LOGOUT_REPLY = ("Done: I've signed you out of this support chat and forgotten yo
 CANT_DO_REPLY = ("I'm not able to do that for you from here. I can process refunds, change, cancel or reactivate "
                  "your plan, or open a ticket for a specialist. For other changes, like security settings, you can do "
                  "it yourself in Settings, and I'm happy to walk you through the steps.")
+
+ALREADY_OPEN_REPLY = ("You already have ticket {ticket} open for this, so I haven't opened another one. A specialist "
+                      "will follow up by email within 1 business day.")

@@ -25,7 +25,9 @@ get_settings.cache_clear()
 @pytest.fixture(scope="session", autouse=True)
 async def corpus():
     await ingest("heading")
-    from app import memory
+    from app import db, memory
+    async with db.connection() as conn:   # tickets from earlier runs would be reused as "already open"
+        await conn.execute("DELETE FROM tickets")
     await memory.seed_tickets()
     yield
 

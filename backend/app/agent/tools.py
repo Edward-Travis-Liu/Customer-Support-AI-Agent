@@ -293,6 +293,19 @@ async def execute_action(args: dict, s: SessionState, t: TurnState) -> dict:
     return result
 
 
+async def find_open_ticket(s: SessionState, text: str) -> str | None:
+    """The verified customer's open ticket about the same topic as `text`, if any."""
+    if not s.verified_customer_id:
+        return None
+    try:
+        from app import memory
+        tickets = await memory.tickets_for(s.verified_customer_id, limit=10)
+    except Exception:   # noqa: BLE001 - no lookup means no de-duplication, never a failed turn
+        return None
+    return next((tk["id"] for tk in tickets
+                 if tk["status"] == "open" and guardrails.same_topic(text, f"{tk['summary']} {tk['reason']}")), None)
+
+
 async def escalate_to_human(args: dict, s: SessionState, t: TurnState) -> dict:
     """Opening a ticket on the customer's behalf needs their consent, like any other action. It is created
     immediately only when (a) the system escalates (low confidence after clarifying, high risk, outage),
@@ -318,13 +331,24 @@ async def escalate_to_human(args: dict, s: SessionState, t: TurnState) -> dict:
         return {"status": "verification_required",
                 "instruction": "Tickets are tied to a customer account. Ask for their account email and 4-digit PIN; "
                                "the ticket is opened automatically once they are verified. Do not say a ticket exists."}
+    # An action that was waiting for confirmation (e.g. "cancel Pro" when the outage hit) is kept with the ticket,
+    # so it can be offered again. (args["_carry"] is set only by code, e.g. the outage path.)
+    carried = args.get("_carry") or (pending if pending and pending.get("action") != "escalate" else None)
+    existing = None if carried else await find_open_ticket(s, f"{reason} {args.get('summary') or ''}")
+    if existing:
+        # Asking about the same thing again doesn't open a second ticket: the specialist already has it.
+        if pending.get("action") == "escalate":
+            s.pending_action = None
+        if existing not in s.tickets:
+            s.tickets.append(existing)
+        t.escalated = True
+        return {"status": "already_open", "ticket_id": existing,
+                "instruction": "The customer already has this ticket open for the same topic. Tell them, and do not "
+                               "open another one."}
     await _simulated_latency()
     ticket = crm.new_id("ESC")
     s.tickets.append(ticket)
-    # Persist it so the customer can ask about it later, from a new session. An action that was waiting for
-    # confirmation (e.g. "cancel Pro" when the outage hit) is kept with it, so it can be offered again.
-    # (args["_carry"] is set only by code, e.g. the outage path, which derives it from the customer's words.)
-    carried = args.get("_carry") or (pending if pending and pending.get("action") != "escalate" else None)
+    # Persist it so the customer can ask about it later, from a new session.
     try:
         from app import memory
         await memory.save_ticket(ticket, s, reason, (args.get("summary") or reason)[:500],
@@ -413,6 +437,7 @@ async def run_tool(name: str, args: dict, s: SessionState, t: TurnState) -> tupl
             if attempt == 0:
                 await asyncio.sleep(0.3)
     t.tool_failures += 1
+    t.failed_tools.append(name)
     return "failed", {"status": "error", "error": last_error,
                       "instruction": "This system is temporarily unavailable. Tell the customer plainly, do not invent "
                                      "the result, and offer to escalate or try again later."}, 2

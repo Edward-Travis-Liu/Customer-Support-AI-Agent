@@ -235,16 +235,16 @@ async def test_unclear_request_asks_once_then_escalates():
 async def test_low_retrieval_confidence_clarifies_then_escalates(monkeypatch):
     from app.config import get_settings
     monkeypatch.setattr(get_settings(), "retrieval_min_similarity", 0.99)
-    policy_q = {"in_scope": True, "requires_policy": True, "intent": "discounts", "injection": False}
+    policy_q = {"in_scope": True, "requires_policy": True, "intent": "mobile_app", "injection": False}
 
     def turn_script():
-        return FakeLLM(plan=[completion(tool_calls=[("search_policies", {"query": "student discount"})]),
+        return FakeLLM(plan=[completion(tool_calls=[("search_policies", {"query": "android tablet app"})]),
                              completion("I couldn't find that in our policies.")], classify=policy_q)
 
-    first, steps, _, sid = await run(turn_script(), "do u do studnt discounts")
-    assert first["outcome"] == "clarify" and "question about discounts" in first["text"]
+    first, steps, _, sid = await run(turn_script(), "is there an andriod tablet app")
+    assert first["outcome"] == "clarify" and "question about mobile app" in first["text"]
     assert any(s["key"] == "clarify" and s["status"] == "done" for s in steps)
-    second, _, _, _ = await run(turn_script(), "student discount for uni", session_id=sid)
+    second, _, _, _ = await run(turn_script(), "the android app for tablets", session_id=sid)
     assert second["outcome"] == "escalated"
 
 
@@ -262,3 +262,13 @@ async def test_high_risk_goes_straight_to_a_human():
     answer, _, _, _ = await run(fake, "someone logged into my account from another country")
     assert answer["outcome"] == "escalated"
     assert all("routing classifier" in c[1]["messages"][0]["content"] for c in fake.calls)
+
+
+async def test_policy_search_down_escalates_instead_of_forcing_search_again():
+    # The model keeps drafting without sources; with search down, code must not re-force it until the budget runs out.
+    fake = FakeLLM(plan=[completion(tool_calls=[("search_policies", {"query": "refund window"})])]
+               + [completion("Refunds are allowed within 30 days.")] * 6)
+    answer, steps, _, _ = await run(fake, "How long is the refund window?", modes=["tool_down"])
+    assert sum(1 for s in steps if s.get("tool") == "search_policies" and s["status"] == "failed") == 1
+    assert any("policy search unavailable" in s["detail"] for s in steps)
+    assert answer["outcome"] == "escalated" and "policy system" in answer["text"]

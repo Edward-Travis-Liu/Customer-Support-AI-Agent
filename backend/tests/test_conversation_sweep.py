@@ -264,7 +264,7 @@ async def test_account_status_question_with_policy_hungry_classifier_is_not_clar
     assert not any("forcing policy search" in s["detail"] for s in steps)
 
 
-# ---------------------------------------------------------------- refund flow from manual testing (fix8)
+# ---------------------------------------------------------------- refund flow
 
 async def test_verified_session_gets_full_tool_list_and_account_in_prompt():
     c = Convo()
@@ -345,7 +345,7 @@ async def test_model_cannot_set_internal_system_flag():
     assert answer["session"]["tickets"] == []
 
 
-# ---------------------------------------------------------------- fix9
+# ---------------------------------------------------------------- plan comparison, citations, confirmations
 
 async def test_free_user_can_learn_enterprise_features():
     c = Convo()
@@ -480,6 +480,15 @@ async def test_end_voice_by_voice_without_llm():
                                                   "injection": False}),
                                 "stop the voice", session_id=c.sid, mode="chat")   # typed chat: normal turn
     assert answer["end_voice"] is False
+
+
+async def test_goodbye_with_open_proposal_declines_it_and_ends_the_call():
+    c = Convo()
+    await c.login()
+    await c.propose({"action": "cancel_subscription"})
+    answer, _ = await c.say("that's all, thanks, bye", mode="voice")
+    assert answer["end_voice"] is True and "won't make that change" in answer["text"]
+    assert answer["session"]["pending_action"] is None and c.last_fake.calls == []
 
 
 @pytest.mark.parametrize("name,ask", [("cancel", {"action": "cancel_subscription"}),
@@ -754,3 +763,27 @@ async def test_stranger_sees_no_transcript():
     answer, _ = await c.say("I have ticket ESC-100101")
     assert "verify first" in answer["text"] and "Last time" not in answer["text"]
     assert answer["session"]["resumed_ticket"] is None
+
+
+async def test_same_question_again_points_to_the_open_ticket(monkeypatch):
+    # Clarify, then escalate once. Asking the same thing again reuses that ticket: no new clarification, no duplicate.
+    from app.config import get_settings
+    monkeypatch.setattr(get_settings(), "retrieval_min_similarity", 0.99)
+    q = {"in_scope": True, "requires_policy": True, "intent": "mobile_app", "injection": False}
+
+    def plan():
+        return [completion(tool_calls=[("search_policies", {"query": "android tablet app"})]), completion("Not sure.")]
+    c = Convo()
+    await c.login()
+    answer, _ = await c.say("Do you have an Android tablet app?", plan(), classify=q)
+    assert answer["outcome"] == "clarify"
+    answer, _ = await c.say("I mean an android app for my tablet", plan(), classify=q)
+    assert answer["outcome"] == "escalated"
+    ticket = answer["session"]["tickets"][-1]
+    answer, steps = await c.say("Do you have an Android tablet app?", plan(), classify=q)
+    assert answer["text"].startswith(f"You already have ticket {ticket} open")
+    assert answer["session"]["tickets"] == [ticket] and not any(s["key"] == "escalate" for s in steps)
+    answer, _ = await c.say("I'd like to talk to a human about the android tablet app", [
+        completion(tool_calls=[("escalate_to_human", {"reason": "android tablet app", "summary": "android tablet app"})]),
+        completion(f"You already have ticket {ticket} open.")], classify=q)
+    assert answer["session"]["tickets"] == [ticket]           # the model's own escalation is de-duplicated too
