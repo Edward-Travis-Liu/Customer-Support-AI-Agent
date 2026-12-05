@@ -11,7 +11,7 @@ if not TEST_DB:
     pytest.skip("set TEST_DATABASE_URL to a disposable Postgres database with pgvector", allow_module_level=True)
 
 os.environ.update(DATABASE_URL=TEST_DB, EMBED_MODEL="hash", RETRIEVAL_MIN_SIMILARITY="0.05",
-                  GROQ_API_KEY="test", GEMINI_API_KEY="test", LLM_MAX_RETRIES="1")
+                  GROQ_API_KEY="test", OPENROUTER_API_KEY="test", LLM_MAX_RETRIES="1")
 
 from app import chaos  # noqa: E402
 from app.agent import crm  # noqa: E402
@@ -25,6 +25,8 @@ get_settings.cache_clear()
 @pytest.fixture(scope="session", autouse=True)
 async def corpus():
     await ingest("heading")
+    from app import memory
+    await memory.seed_tickets()
     yield
 
 
@@ -72,5 +74,5 @@ class FakeLLM:
         s = get_settings()
         return LLMClient(providers=[
             Provider("groq", "http://groq", "k", {"main": s.groq_model, "fast": s.groq_fast_model}),
-            Provider("gemini", "http://gemini", "k", {"main": s.gemini_model, "fast": s.gemini_model}),
+            Provider("openrouter", "http://openrouter", "k", {"main": s.openrouter_model, "fast": s.openrouter_model}),
         ], transport=httpx.MockTransport(self.handler))

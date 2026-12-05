@@ -67,3 +67,58 @@ def test_normalize_native_citations():
 def test_contains_affirmation_requires_leading_yes(msg, yes):
     from app.agent.guardrails import contains_affirmation
     assert contains_affirmation(msg) == yes
+
+
+@pytest.mark.parametrize("spoken,written", [
+    ("It's Alice at example.com. The pin is 1234 I guess.", "It's alice@example.com. The pin is 1234 I guess."),
+    ("alice at example dot com, pin one two three four", "alice@example.com, pin 1234"),
+    ("my pin is 12 34", "my pin is 1234"),
+    ("I was charged 20 on Nov 2", "I was charged 20 on Nov 2"),          # not a PIN: left alone
+    ("cancel at the end of the month", "cancel at the end of the month"),
+])
+def test_normalize_spoken(spoken, written):
+    from app.agent.guardrails import normalize_spoken
+    assert normalize_spoken(spoken) == written
+
+
+@pytest.mark.parametrize("msg,hold", [
+    ("Oh, wait a minute, wait a minute.", True), ("hold on", True), ("one sec please", True), ("um let me check", True),
+    ("wait, can I get a refund?", False), ("ok", False), ("yes", False),
+])
+def test_is_hold(msg, hold):
+    from app.agent.guardrails import is_hold
+    assert is_hold(msg) == hold
+
+
+@pytest.mark.parametrize("msg,expected", [
+    ("Do it now, do it now, do it now.", "yes"), ("Yes, yes, go, okay, okay.", "yes"), ("forget about it.", "no"),
+])
+def test_spoken_confirmations(msg, expected):
+    from app.agent.guardrails import confirmation_reply
+    assert confirmation_reply(msg) == expected
+
+
+@pytest.mark.parametrize("msg,kind", [
+    ("Shut up, shut up.", "stop"), ("It's okay. Stop speaking.", "stop"),
+    ("Okay, there are nothing you can help me.", "closing"), ("That's all, bye", "closing"),
+    ("Could you give me the confirmation code, please?", "code"), ("Okay, okay, that's fine.", "ack"),
+    ("Is 50 GB enough storage?", None), ("How do I stop it from renewing?", None),
+])
+def test_housekeeping_detectors(msg, kind):
+    from app.agent import guardrails as g
+    found = {"stop": g.asks_to_stop(msg), "closing": g.is_closing(msg), "code": g.asks_for_code(msg),
+             "ack": g.is_acknowledgement(msg)}
+    assert [k for k, v in found.items() if v] == ([kind] if kind else [])
+
+
+@pytest.mark.parametrize("msg", ["Sure, definitely do it.", "Hmm, okay, I guess.", "Yes, yes, yes.", "Ah, looks fine to me."])
+def test_spoken_yes_with_fillers(msg):
+    from app.agent.guardrails import confirmation_reply
+    assert confirmation_reply(msg) == "yes"
+
+
+@pytest.mark.parametrize("msg,off", [("Got it. Stop the voice now.", True), ("turn off voice", True),
+                                     ("switch to text please", True), ("does the voice plan cost more?", False)])
+def test_asks_to_end_voice(msg, off):
+    from app.agent.guardrails import asks_to_end_voice
+    assert asks_to_end_voice(msg) == off

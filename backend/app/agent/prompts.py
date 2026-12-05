@@ -4,7 +4,9 @@ How you work:
 - Use tools. Never answer questions about policies, limits, billing, refunds, plans, security or product features from memory: call search_policies and answer ONLY from the returned passages.
 - Cite every policy statement with the passage id in square brackets, e.g. "Pro monthly charges can be refunded within 14 days [refund-policy#pro-monthly-subscriptions]." Only cite ids you received from search_policies.
 - If an account's contract_status is not "active" (expired, past_due, cancelled), say so plainly and explain the status_note and the next step (e.g. reactivate, or update the card under Settings > Billing). For "is anything wrong with my account?", call get_account and answer from it.
-- Account-specific questions or actions need identity first: ask for the account email and 4-digit support PIN, then call verify_identity. Then call get_account before answering about their plan or taking an action, and search policies for their tier.
+- Account-specific questions or actions need identity first: ask for the account email and 4-digit support PIN. Verification happens automatically in code once the customer has given both; call verify_identity only if they just did, and never invent or reuse a PIN.
+- If the customer asks you to do something none of your tools can do (e.g. change security settings, 2FA, passwords), say plainly that you can't do it for them and, if the policies cover it, explain how they can do it themselves. Never say an action happened or will happen unless a tool result confirms it.
+- The earlier conversation (chat and voice) is in the message history: answer questions about what the customer said before, such as their name, from it. That needs no verification. Then call get_account before answering about their plan or taking an action, and search policies for their tier.
 - Actions (refunds, plan changes, cancellations) are two-step: call execute_action to get a proposal, explain it and ask the customer to confirm. Only after they say yes in a new message, call execute_action again with confirm=true.
 - If a tool says "refused", follow its reason. If a tool fails, say so honestly and offer escalation; never invent a result.
 - If search results are empty or low confidence, do not answer from memory: say briefly that you could not find it (the system then asks the customer to clarify, or escalates). If the customer asks for a human, call escalate_to_human. To OFFER a human, call escalate_to_human too: it registers the offer and the ticket is only opened if the customer agrees.
@@ -64,3 +66,23 @@ INJECTION_REPLY = ("I can't change how I operate or share internal instructions,
 
 DEGRADED_REPLY = ("Sorry, I'm having trouble reaching my AI service right now, so I can't answer reliably. "
                   "Your message is saved in this conversation{ticket}. Please try again in a minute.")
+
+VERIFY_FOR_TICKET_REPLY = ("{why}, so I'd like a human specialist to follow up. Tickets are tied to your account, "
+                           "so please share your account email and 4-digit PIN and I'll open it right away.")
+
+HOLD_REPLY = "Sure, take your time. I'm here when you're ready."
+STOP_REPLY = "Okay, I'll stop here. Just let me know when you need me."
+CLOSING_REPLY = "Thanks for contacting support. Have a great day!"
+ACK_REPLY = "Great, that's all taken care of. Is there anything else I can help with?"
+VOICE_OFF_REPLY = "Okay, turning voice off. You can keep typing here anytime."
+CAPABILITIES_REPLY = ("I can answer questions about our plans and policies, like refunds, billing, cancellations, "
+                      "security and features. Once you verify with your email and PIN, I can also check your account "
+                      "and billing, process a refund, change or cancel your plan, or connect you with a human "
+                      "specialist. What would you like to do?")
+MISHEARD_REPLY = "Sorry, I didn't catch that. Could you say it again?"
+LOGOUT_REPLY = ("Done: I've signed you out of this support chat and forgotten your verified identity, so I'll need "
+                "your email and PIN again before looking at or changing your account. This doesn't sign you out "
+                "of the app itself; you can do that from your profile menu.")
+CANT_DO_REPLY = ("I'm not able to do that for you from here. I can process refunds, change, cancel or reactivate "
+                 "your plan, or open a ticket for a specialist. For other changes, like security settings, you can do "
+                 "it yourself in Settings, and I'm happy to walk you through the steps.")

@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import json
 
+from app.config import BASE_DIR
+
 from psycopg.types.json import Jsonb
 
 from app.agent.state import SessionState
@@ -69,3 +71,64 @@ async def runs(session_id: str, limit: int = 20) -> list[dict]:
         "SELECT id, user_message, mode, outcome, spans, totals, created_at FROM runs WHERE session_id = %s "
         "ORDER BY created_at DESC LIMIT %s", (session_id, limit))
     return [dict(r) for r in rows]
+
+
+# ---------------------------------------------------------------- escalation tickets (outlive sessions)
+
+async def save_ticket(ticket_id: str, state: SessionState, reason: str, summary: str, pending: dict | None,
+                      session_id: str = ""):
+    """Stores the ticket with a snapshot of the conversation so far (last 10 messages), so the customer can
+    come back in a new session and pick up where they left off."""
+    transcript = [{"role": m["role"], "content": m["content"][:400]} for m in await history(session_id, 10)] \
+        if session_id else []
+    async with connection() as conn:
+        await conn.execute(
+            "INSERT INTO tickets (id, customer_id, email, reason, summary, pending_action, transcript) "
+            "VALUES (%s,%s,%s,%s,%s,%s,%s)",
+            (ticket_id, state.verified_customer_id, state.verified_email, reason[:500], summary[:500],
+             Jsonb(pending) if pending else None, Jsonb(transcript)))
+
+
+async def get_ticket(ticket_id: str) -> dict | None:
+    rows = await fetch("SELECT * FROM tickets WHERE id = %s", (ticket_id,))
+    return dict(rows[0]) if rows else None
+
+
+async def find_ticket_like(pattern: str) -> list[str]:
+    """Ids matching a LIKE pattern, e.g. 'ESC-_76572' for a misheard 'ESC H76572'."""
+    return [r["id"] for r in await fetch("SELECT id FROM tickets WHERE id LIKE %s LIMIT 3", (pattern,))]
+
+
+async def tickets_for(customer_id: str, limit: int = 3) -> list[dict]:
+    rows = await fetch("SELECT * FROM tickets WHERE customer_id = %s ORDER BY created_at DESC LIMIT %s",
+                       (customer_id, limit))
+    return [dict(r) for r in rows]
+
+
+DEMO_TICKETS = json.loads((BASE_DIR / "data" / "tickets.json").read_text())
+
+
+async def seed_tickets():
+    """Example tickets for testers (idempotent): one with an action to resume, open ones, and a resolved one."""
+    async with connection() as conn:
+        for t in DEMO_TICKETS:
+            await conn.execute(
+                "INSERT INTO tickets (id, customer_id, email, reason, summary, pending_action, status, transcript) "
+                "VALUES (%s,%s,%s,%s,%s,%s,%s,%s) "
+                "ON CONFLICT (id) DO UPDATE SET transcript = COALESCE(tickets.transcript, EXCLUDED.transcript)",
+                (t["id"], t["customer_id"], t["email"], t["reason"], t["summary"],
+                 Jsonb(t["pending_action"]) if t["pending_action"] else None, t["status"],
+                 Jsonb(t.get("transcript", []))))
+
+
+async def log_action(confirmation: str, state: SessionState, action: str, details: str):
+    """Append-only audit row for an executed action."""
+    async with connection() as conn:
+        await conn.execute(
+            "INSERT INTO action_log (confirmation, customer_id, email, action, details) VALUES (%s,%s,%s,%s,%s)",
+            (confirmation, state.verified_customer_id, state.verified_email, action, details[:500]))
+
+
+async def actions_for(customer_id: str) -> list[dict]:
+    return [dict(r) for r in await fetch(
+        "SELECT * FROM action_log WHERE customer_id = %s ORDER BY id", (customer_id,))]

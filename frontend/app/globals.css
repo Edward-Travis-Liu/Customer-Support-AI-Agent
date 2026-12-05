@@ -28,7 +28,9 @@ button.small, .small { font-size: 12px; }
 .tier-free { background: #f1f5f9; color: #334155; }
 .demo-accounts { position: relative; font-size: 13px; }
 .demo-accounts summary { cursor: pointer; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; list-style: none; }
-.demo-accounts table { position: absolute; right: 0; top: 40px; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 8px; z-index: 10; font-size: 12px; white-space: nowrap; box-shadow: 0 8px 24px rgba(0,0,0,.08); }
+.demo-pop { position: absolute; right: 0; top: 40px; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; z-index: 10; font-size: 12px; box-shadow: 0 8px 24px rgba(0,0,0,.08); width: max-content; max-width: min(640px, 90vw); }
+.demo-pop .fine { white-space: normal; margin: 0 0 6px; }
+.demo-pop table { white-space: nowrap; }
 .demo-accounts td { padding: 2px 8px; }
 
 .messages { flex: 1; overflow-y: auto; padding: 20px; display: flex; flex-direction: column; gap: 12px; }
@@ -70,13 +72,21 @@ button.small, .small { font-size: 12px; }
 .typing i:nth-child(2) { animation-delay: .15s; } .typing i:nth-child(3) { animation-delay: .3s; }
 @keyframes blink { 50% { opacity: .2; } }
 
-.voicebar { display: flex; align-items: center; gap: 12px; margin: 0 20px; padding: 8px 12px; border-radius: 12px; background: var(--panel); border: 1px solid var(--line); }
-.voicebar.user-speaking { border-color: var(--ok); }
-.voicebar.speaking { border-color: var(--violet); }
-.voice-text { display: flex; flex-direction: column; font-size: 13px; flex: 1; min-width: 0; }
-.voice-state { font-weight: 600; }
-.caption { color: var(--muted); font-style: italic; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.hint { font-size: 11px; color: var(--muted); }
+/* Voice mode = a live call bar above the transcript */
+.callbar { display: flex; align-items: center; gap: 12px; margin: 10px 20px 0; padding: 10px 14px; border-radius: 14px; background: #0f172a; color: #e2e8f0; box-shadow: 0 4px 14px rgba(15, 23, 42, .18); }
+.call-dot { width: 10px; height: 10px; border-radius: 50%; background: var(--ok); flex: none; animation: pulse 1.6s infinite; }
+.callbar.speaking .call-dot, .callbar.thinking .call-dot { background: var(--violet); }
+@keyframes pulse { 0% { box-shadow: 0 0 0 0 rgba(22, 163, 74, .6); } 100% { box-shadow: 0 0 0 10px rgba(22, 163, 74, 0); } }
+.call-info { display: flex; flex-direction: column; font-size: 13px; flex: 1; min-width: 0; }
+.call-title { font-weight: 600; font-variant-numeric: tabular-nums; }
+.call-state { color: #94a3b8; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.callbar.user-speaking .call-state { color: #4ade80; }
+.callbar.speaking .call-state { color: #c4b5fd; }
+.callbar .caption { color: #cbd5e1; }
+.callbar .error-text { color: #fca5a5; }
+.hangup { background: var(--bad); border-radius: 999px; padding: 8px 16px; flex: none; }
+.call-note { margin: 10px 20px 0; font-size: 13px; color: var(--muted); }
+.hint { font-size: 11px; color: #94a3b8; }
 .composer { display: flex; gap: 8px; padding: 12px 20px 16px; }
 .composer input { flex: 1; padding: 10px 14px; border-radius: 10px; border: 1px solid var(--line); font: inherit; }
 .mic { background: var(--panel); color: var(--ink); border: 1px solid var(--line); white-space: nowrap; }

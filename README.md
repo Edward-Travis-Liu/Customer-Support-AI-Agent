@@ -1,12 +1,35 @@
 # Customer Support Agent
 
-A full-stack customer support agent for a fictional project-management service (Free / Pro / Enterprise plans). It answers by **streaming chat** or **live voice**, grounds policy answers in a **pgvector RAG index**, chains **tools** to verify identity, check the subscription and contract, pull tier-specific docs and take an action, and **escalates** when it isn't confident. Every step is visible live in the UI and in an **observability drawer** (prompts, latency, tokens, estimated cost).
+A support agent for a made-up project-management service with Free, Pro and Enterprise plans. You can chat with it or call it from the browser. It looks up your account, answers policy questions from its docs, and makes simple account changes like refunds and plan changes. If it isn't sure, it hands you to a human. You can watch every step it takes as it happens.
 
-- **Live demo:** `<your Vercel URL>` (the backend runs on a free tier and sleeps when idle, so the first request can take 30 to 60 s)
+- **Live demo:** `<your Vercel URL>` (the backend sleeps when idle, so the first message can take about a minute)
 - **Walkthrough:** `<your Loom URL>`
-- **Demo accounts:** see "Demo accounts" in the app header, e.g. `alice@example.com` / PIN `1234` (Pro monthly)
+- **Test logins:** open **Demo accounts** in the app header, e.g. `alice@example.com` / PIN `1234`
 
-Everything runs on free tiers: Groq (LLM + Whisper), Google AI Studio (fallback LLM), Neon (Postgres + pgvector), Render (API), Vercel (UI). Embeddings run locally.
+Everything runs on free tiers: Groq for the LLM and speech-to-text, Neon for Postgres + pgvector, Render for the API and Vercel for the UI. Embeddings run locally.
+
+---
+
+## What it does
+
+### Required by the brief
+
+| Requirement | How it's done |
+|---|---|
+| Streaming chat with live step status | `POST /api/chat` streams Server-Sent Events. Each step ("Verifying identity", "Searching policies"…) appears as it starts and finishes. |
+| Voice with waveform, live transcripts and interruptions | 📞 **Call** opens a call bar with a live waveform. Speech goes through Groq Whisper, and replies are spoken by the browser. Talk over the agent and it stops. |
+| Observability drawer | **Show traces** lists every LLM and tool call with its latency, tokens, estimated cost and full prompt. |
+| RAG with confidence thresholds and verification | Hybrid search over pgvector. Weak matches are thrown away, answers are checked against their sources, and anything unsupported goes to a human. |
+| Autonomous loop chaining 3+ tools | Identity → subscription and contract → tier-specific docs → the action, each shown as a live step. |
+| Graceful fallbacks | Retries, a backup model, circuit breakers, tool retries, and an honest "I can't reach my AI service" mode. There's a toggle in the drawer for each failure. |
+| Memory across chat and voice | Both use the same session. Verify by voice, then keep typing. |
+
+### Our additions
+
+- **Account actions need your yes.** The agent proposes a refund or plan change, and nothing happens until you confirm.
+- **Tickets you can come back to.** A ticket keeps the conversation it came from. Quote the ticket number in a later visit and the agent picks up where you left off, but only for the account that owns it.
+- **Every test starts clean.** Each visit gets its own copy of the demo accounts, so testers can't break each other's data. Real changes still go into an `action_log` table.
+- **Optional third LLM.** OpenRouter's free router is the last fallback if you set its key.
 
 ---
 
@@ -15,291 +38,294 @@ Everything runs on free tiers: Groq (LLM + Whisper), Google AI Studio (fallback 
 ```mermaid
 flowchart LR
   subgraph Browser["Next.js (Vercel)"]
-    UI[Chat UI + step timeline]
-    V[Voice: mic → VAD → WAV<br/>speechSynthesis + barge-in]
-    D[Observability drawer]
+    UI[Chat + live steps]
+    V[Voice call: mic → VAD → WAV<br/>browser TTS + barge-in]
+    D[Traces drawer]
   end
   subgraph API["FastAPI (Render)"]
     SSE["/api/chat (SSE)"]
     STT["/api/stt"]
-    AG[Agent state machine]
-    T[Tools + policy layer]
-    G[Guardrails]
+    AG[Agent loop]
+    T[Tools + business rules]
     LLM[LLM client<br/>retry · failover · breaker]
     R[Hybrid retriever]
   end
-  DB[(Postgres + pgvector<br/>chunks · sessions · messages · runs)]
+  DB[(Postgres + pgvector)]
   CRM[(Mock CRM)]
-  Groq[[Groq: Llama + Whisper]]
-  Gem[[Gemini fallback]]
+  Groq[[Groq: gpt-oss + Whisper]]
+  OR[["OpenRouter free (optional)"]]
 
-  UI -- POST, stream events --> SSE --> AG
-  V -- utterance WAV --> STT --> Groq
-  V -- transcript, mode=voice --> SSE
-  AG --> G & T & LLM
+  UI --> SSE --> AG
+  V --> STT --> Groq
+  V -- transcript --> SSE
+  AG --> T & LLM
   T --> R --> DB
   T --> CRM
   AG --> DB
   LLM --> Groq
-  LLM -. failover .-> Gem
-  SSE -- step / trace / answer --> UI & D
+  LLM -. failover .-> OR
+  SSE -- steps / traces / answer --> UI & D
 ```
 
-**One agent, two modalities.** Voice is speech-to-text in front of the *same* `/api/chat` endpoint with `mode=voice`. Chat and voice therefore share the tools, guardrails, traces and **session memory**: verify by voice, keep going by typing.
+Voice isn't a separate bot. It's speech-to-text in front of the same `/api/chat` endpoint, so chat and voice share the tools, the guardrails, the traces and the memory.
 
-### One turn, end to end
-
-1. `POST /api/chat` opens an SSE stream. The server loads the session (structured state + recent transcript).
-2. **GUARD**: regex check for obvious injection, then a small, fast LLM classifies scope, whether the answer needs policy grounding, and injection attempts.
-3. **PLAN ⇄ ACT**: the main LLM chooses tools (OpenAI-style function calling); the code runs them through the policy layer. Each call streams a `step` event ("Verifying identity… ✓ verified Alice Moreno").
-4. **VERIFY**: the draft answer goes through deterministic citation checks and an LLM grounding judge. If it fails, it is regenerated once with feedback; if it fails again, or retrieval confidence was too low, the turn goes to **ESCALATE**.
-5. **RESPOND**: the verified answer is sent with citations, stored in memory, and spoken if in voice mode. Every span (LLM call, tool call, guard) has already been streamed to the drawer.
+**One turn:**
+1. Check the message: injection patterns, scope, and whether the answer needs the policy docs.
+2. Loop: the model picks a tool, the code runs it, and the result streams to the UI. Repeat until the model has an answer.
+3. Check the answer: are the citations real, and is every claim supported? If not, try once more, then escalate.
+4. Send it, save it, and speak it if you're on a call.
 
 ---
 
-## Agent design
+## The agent loop
 
-### A hand-written state machine, not a framework
+It's a small hand-written state machine (`backend/app/agent/loop.py`), not a framework:
 
 ```
-GUARD ──out of scope / injection──► DECLINE ─────────────────────────┐
-  │                                                                   ▼
-  ▼                                                                RESPOND ──► DONE
-PLAN ◄──── ACT            (LLM picks tools; code runs them)           ▲
-  │  └─tool calls─┘                                                   │
-  ├─draft answer──► VERIFY ──grounded────────────────────────────────┤
-  │                   ├──ungrounded (1 retry)──► PLAN                 │
-  │                   └──still ungrounded / low confidence──► ESCALATE┤
-  └─all LLMs down──► DEGRADED ────────────────────────────────────────┘
+GUARD ──out of scope / injection──► DECLINE ─────────────────────┐
+  │  └──unclear──► CLARIFY (once, then ESCALATE) ────────────────┤
+  ▼                                                               ▼
+PLAN ◄──► ACT          (model picks tools, code runs them)     RESPOND
+  │                                                               ▲
+  ├─draft──► VERIFY ──grounded───────────────────────────────────┤
+  │            ├──not grounded──► PLAN (once) ──► ESCALATE ──────┤
+  │            └──no confident source──► CLARIFY / ESCALATE ─────┤
+  └─LLM down──► DEGRADED ────────────────────────────────────────┘
 ```
 
-`backend/app/agent/loop.py` is about 300 lines. Every transition is explicit, every phase emits a UI step and a trace span, and the safety behaviour is made of **transitions**, not prompt suggestions:
+I chose a hand-written loop so every decision is visible and testable. In LangGraph terms, each phase is a node and each `return Phase.X` is an edge.
 
-| Behaviour | How it is enforced |
+**The model chooses, the code decides.** The model picks which tool to call. Everything that matters is enforced in code:
+
+| Tool | Guarded by code |
 |---|---|
-| Don't answer policy questions from memory | If the classifier says grounding is required and the model drafts an answer without calling `search_policies`, the loop **injects a retrieval call** and replans. |
-| Bounded autonomy | Step budget (`MAX_AGENT_STEPS=6`) → escalate. |
-| Self-correction | One regeneration with the verifier's feedback, then escalate. |
-| Never hang the UI | Any LLM outage → DEGRADED with a canned, honest reply (and a ticket if the customer is verified). |
+| `verify_identity` | Email and PIN are taken from the customer's own messages, never from the model. Locks after 3 failures. |
+| `get_account` / `get_billing_history` | No customer-id argument: they always read the verified customer. |
+| `search_policies` | The tier filter comes from the verified account, not from the model. |
+| `execute_action` | Eligibility rules live in code. The first call only proposes. It runs only after the customer says yes in a later message. |
+| `escalate_to_human` | Opens a ticket on the verified account. |
 
-How this maps to LangGraph, for comparison: each phase is a node, the `return Phase.X` statements are conditional edges, `SessionState` is the checkpointed graph state, and `TurnState` is per-invocation state. I chose the plain version because the assessment is about understanding the loop: here, nothing is hidden behind a framework abstraction, and it costs no extra dependencies.
-
-### "The model chooses, the code decides"
-
-The LLM decides *which* tool to call and with what arguments. **Every precondition and business rule lives in code** (`backend/app/agent/tools.py`):
-
-| Tool | What the model controls | What the code enforces |
-|---|---|---|
-| `verify_identity(email, pin)` | the credentials it heard | lockout after 3 failures; the PIN is masked in steps and traces |
-| `get_account()` | nothing: **no customer id argument** | always reads the *verified* customer, so "look up carol@example.com" can't leak another account |
-| `search_policies(query)` | the query | **tier filter comes from verified session state**, not from the model |
-| `execute_action(action, target_tier?, confirm?)` | which action | refused until verified and the account is loaded; eligibility rules (14/30-day windows, past-due, Enterprise contracts) computed in code; **two-phase**: the first call only proposes, and `confirm=true` is honoured only in a *later* turn than the proposal, so the model can't self-confirm |
-| `escalate_to_human(reason, summary)` | summary | ticket creation |
-
-A refused precondition is returned to the model as data (`{"status": "refused", "reason": ...}`) so it can recover, for example by asking for the PIN. Prompt injection can therefore at worst make the model *ask* for something the code then refuses.
-
-### Memory
-
-- **`SessionState`** (durable, Postgres JSONB): facts established **by tools**, such as verified customer, tier, contract status, pending action, completed actions and tickets. It is injected into the system prompt as trusted facts.
-- **Transcript**: the last 16 user/assistant messages. Tool call/result pairs are **not** replayed into later turns: their durable outcomes are already in `SessionState`, which keeps prompts short and avoids stale tool output being re-read as truth.
-- Both modes write to the same session (the session id lives in `localStorage`), so reloading the page or switching chat ⇄ voice keeps context.
-- On voice **barge-in**, the stored assistant message is rewritten to **only what the customer actually heard** (`"... within 30 days [interrupted by customer]"`), so the next turn's context matches reality.
+Guards like forced retrieval, the step budget (6) and the grounding retry are transitions in the loop, not suggestions in a prompt.
 
 ---
 
 ## RAG and grounding
 
-### Corpus
+### Corpus and chunking
 
-11 markdown policy and guide documents (`backend/data/policies/`) with YAML front matter (`doc_id`, `tiers`, `doc_type`, `effective_date`). Sections can narrow the tier with a heading tag, e.g. `## Pro annual subscriptions {tiers=pro}`.
-
-### Chunking choices
+There are 12 markdown policy docs in `backend/data/policies/`, each with front matter for `doc_id` and `tiers`. A section can narrow the tier, e.g. `## Pro annual subscriptions {tiers=pro}`.
 
 | Choice | Why |
 |---|---|
-| **Split on the heading hierarchy first** | A policy section is the natural unit of meaning, and a support question almost always maps to one section ("Pro annual refunds"). Fixed windows cut rules in half or merge the Pro and Enterprise rules into one chunk, which is the worst case for a tier-sensitive answer. |
-| **Breadcrumb prefix, embedded with the text** (`Refund Policy > Pro annual subscriptions`) | Section bodies say things like "within 30 days" without repeating *what* they apply to. The breadcrumb restores that context in both the embedding and the passage the LLM sees. |
-| **Size cap 400 tokens, 60-token overlap, only when needed** | Long sections are packed paragraph by paragraph, then sentence by sentence. In this corpus sections are 20 to 75 tokens, so the cap rarely triggers; overlap only applies to split sections. |
-| **Tier metadata per chunk** | Retrieval filters on `tiers && [customer_tier]` once the customer is verified, so a Pro customer never gets the Enterprise refund rule as context. |
-| **Stable citation ids** (`refund-policy#pro-annual-subscriptions`) | Human-readable and checkable: the verifier rejects any cited id that wasn't retrieved this turn. |
+| Split on headings | A support question usually maps to one policy section ("Pro annual refunds"). Fixed windows cut rules in half or mix Pro and Enterprise rules, which is the worst case here. |
+| Prefix each chunk with its breadcrumb (`Refund Policy > Pro annual subscriptions`) | Section bodies say "within 30 days" without saying *what* is within 30 days. The breadcrumb puts that back, both in the embedding and in what the LLM reads. |
+| Cap at 400 tokens with 60 overlap, only when needed | Sections here are short, so this rarely triggers. |
+| Tier tags on every chunk | Once you're verified, search only returns chunks for your plan, so a Pro customer never sees the Enterprise refund rule. |
+| Stable ids (`refund-policy#pro-annual-subscriptions`) | Readable citations, and the verifier can reject any id that wasn't actually retrieved. |
 
-### Retrieval
+### Retrieval and confidence
 
-Hybrid search in a single SQL query (`backend/app/rag/retriever.py`):
-- **Dense**: `bge-small-en-v1.5` (384-d, local ONNX via fastembed) with cosine similarity in pgvector.
-- **Lexical**: Postgres full-text search (OR-ed terms, `ts_rank_cd`). This catches exact terms that embeddings blur, such as "SCIM", "net-30" and "2FA".
-- **Fusion**: Reciprocal Rank Fusion (k=60). It needs no score calibration between the two lists.
-- **Confidence gate**: RRF scores aren't comparable across queries, so the gate uses the **raw cosine similarity of the best chunk**. Below `RETRIEVAL_MIN_SIMILARITY` the tool returns *no passages* ("do not guess: escalate"), so the model has nothing to paraphrase.
+- **Hybrid search in one SQL query:** pgvector cosine on `bge-small-en-v1.5` embeddings, plus Postgres full-text search for exact terms like "SCIM" or "2FA". The two are merged with Reciprocal Rank Fusion.
+- **Threshold:** if the best chunk's cosine similarity is below `RETRIEVAL_MIN_SIMILARITY`, the search returns nothing. The model can't paraphrase what it never got.
+- **Verification:** a citation check in code, then a small LLM judge that checks each claim against the passages. The agent retries once, then escalates.
+- **Our addition:** before escalating a vague question, the agent asks one clarifying question. Security or legal issues skip that and go straight to a human.
 
 ### Evaluation
 
-`python -m evals.retrieval_eval` runs 24 answerable questions (gold = an answer phrase that must appear in a retrieved chunk) plus 6 unanswerable ones. It compares heading-aware chunking with a fixed-window baseline, and prints the similarity distributions used to choose the threshold.
+`python -m evals.retrieval_eval` runs 24 answerable and 6 unanswerable questions, and compares heading-based chunking with a fixed-window baseline. It also prints the similarity ranges used to pick the threshold.
 
-> **TODO before submitting:** paste your output here, and set `RETRIEVAL_MIN_SIMILARITY` between the "unanswerable max" and "answerable min" it reports.
+> **TODO:** paste your eval output here.
 >
 > | strategy | hit@1 | hit@4 | MRR |
 > |---|---|---|---|
 > | heading (default) | … | … | … |
 > | fixed 120-token windows | … | … | … |
 
-ingested 46 chunks with strategy=heading
-ingested 26 chunks with strategy=fixed
-24 answerable questions, k=4
-
-strategy     hit@1   hit@4     MRR
-heading       0.92    1.00    0.96
-fixed         0.79    1.00    0.89
-
-Top-1 cosine similarity (heading strategy)
-  answerable:   min 0.650  median 0.786
-  unanswerable: max 0.705  median 0.584
-  current RETRIEVAL_MIN_SIMILARITY = 0.62
-  distributions overlap: the similarity gate alone cannot separate them, which is why the grounding verifier exists as a second check
-
-If the two similarity distributions overlap (they usually do somewhat), that is exactly why there is a second check: the similarity gate catches clearly unrelated questions cheaply, and the grounding verifier catches plausible-sounding but unsupported answers.
-
-### Guardrail layers
-
-| Layer | Catches | Outcome |
-|---|---|---|
-| Regex injection check | "ignore previous instructions", "reveal your prompt" | blocked before any LLM call |
-| LLM classifier (fast model) | out-of-scope, subtle injection, whether grounding is needed | decline with an offer of a human, or continue. If the classifier is down it **fails closed** (grounding required). |
-| Forced retrieval | the model answering policy questions from parametric memory | retrieval injected |
-| Retrieval similarity gate | questions the corpus doesn't cover ("student discount?") | escalate |
-| Citation check (deterministic) | invented or missing citation ids | regenerate once, then escalate |
-| Grounding verifier (LLM judge) | claims not supported by passages or tool outputs | regenerate once, then escalate |
-
 ---
 
 ## Voice
 
-A cascaded pipeline built from explicit parts (`frontend/lib/voice.ts`):
-
 ```
-mic ─► AudioWorklet (PCM) ─► energy VAD (adaptive noise floor, 300 ms pre-roll)
-    ─► 16 kHz WAV ─► /api/stt (Groq Whisper) ─► same agent (mode=voice) ─► speechSynthesis
+mic → AudioWorklet → energy VAD → 16 kHz WAV → Groq Whisper → same agent → browser speech
 ```
 
-- **Waveform**: a live mic waveform from an `AnalyserNode` (green while the customer speaks), and a synthetic one while the assistant speaks.
-- **Live transcripts**: interim captions from the Web Speech API where available (Chrome/Edge), with Whisper as the authoritative transcript. The assistant transcript is highlighted word by word as it is spoken.
-- **Interruption handling**: the VAD keeps listening while the agent thinks or speaks, using a **higher threshold and 250 ms minimum** to reject the assistant's own voice.
-  - If the customer talks **while the answer is being spoken**, TTS stops and the server is told exactly which part was heard. Memory is rewritten to that part, and the UI strikes through the rest.
-  - If the customer talks **while the agent is still thinking**, the fetch is aborted, the server cancels the run, and the run is recorded as `interrupted`.
-- The voice prompt asks for 1 to 3 spoken sentences. Citation markers are kept for verification and stripped before speech.
+- **Waveform:** a live mic waveform in the call bar, which also shows who is talking and the call time.
+- **Transcripts:** both sides appear in the chat as you talk, and you can still type during a call.
+- **Interruptions:** a short sound (a cough) only pauses the answer. Real speech stops it, and the agent remembers only the part you actually heard.
+- **Turn-taking:** about 1.4 s of silence ends your turn. Half-finished sentences wait briefly for the rest.
+- **Our additions:** spoken emails and PINs ("alice at example dot com, one two three four") are understood. "That's all, bye" ends the call, and so do 60 s of silence.
 
-**Trade-off:** a speech-to-speech realtime API (OpenAI Realtime, Gemini Live) would have lower latency and built-in barge-in, but it either isn't free or would bypass the grounding pipeline. The cascaded design keeps one agent with one set of guardrails for both modalities and makes interruption logic visible, at the cost of about 1 to 2 s extra latency per turn. Browser TTS is not part of the page's audio graph, so the browser's echo cancellation doesn't fully apply. **Use headphones** for the most reliable barge-in.
+**Trade-off:** a realtime speech-to-speech API would be faster, but it isn't free and would skip the grounding checks. This pipeline adds about 1 to 2 s per turn. Use headphones, so the mic doesn't pick up the agent's own voice.
 
 ---
 
 ## Resilience
 
-| Failure | Behaviour | Demo toggle |
+| Failure | What happens | Toggle in drawer |
 |---|---|---|
-| Primary LLM rate-limited (429) / 5xx | exponential backoff with jitter (honours `Retry-After`, capped), then **failover to Gemini**. The UI shows an "LLM fallback" step, and the drawer shows `groq:RateLimited → gemini:ok`. | `llm_primary_down` |
-| Primary LLM timeout | per-call timeout (`LLM_TIMEOUT_S`), same failover path | `llm_timeout` |
-| Repeatedly failing provider | **circuit breaker** opens after 3 consecutive failures and skips it for 30 s, so a dead provider doesn't add its retry latency to every call | (visible after either toggle) |
-| All LLMs down | DEGRADED: honest canned reply, message saved, ticket opened if verified | `llm_all_down` |
-| Tool transient failure | one automatic retry ("succeeded on retry" in the step) | `tool_flaky` |
-| Tool hard failure | structured error to the model, which tells the customer and offers escalation (never invents a result) | `tool_down` |
-| Unexpected server exception | `error` event, so the UI shows a retry button instead of hanging | |
-| Backend asleep (free hosting) | UI health-polls and shows "server waking up…"; failed sends offer Retry | |
+| Main model rate-limited | Backoff, then switch to Groq's smaller model (Groq limits are per model) | `llm_primary_down` |
+| Main model times out | Same path | `llm_timeout` |
+| All models down | An honest "can't reach my AI service" reply. A verified customer gets a ticket. | `llm_all_down` |
+| Tool glitch | One automatic retry | `tool_flaky` |
+| Tool down | The agent says so and never guesses. It escalates if policy search is down. | `tool_down` |
+| A model keeps failing | A circuit breaker skips it for 30 s | |
 
-Failure injection is **per request** (a `ContextVar`), so toggling chaos in one browser doesn't affect anyone else's session. The circuit breaker is process-wide by design.
+Toggles only affect your own session. **Our addition:** with `OPENROUTER_API_KEY` set, OpenRouter's free router is the last fallback.
 
 ---
 
+## Memory
+
+- **Required:** one session per visit, shared by chat and voice. It holds the last 16 messages plus the facts tools established (who you are, your plan, any pending action).
+- **Our additions:** `tickets` keep the conversation they came from, so you can resume one in a later visit, and `action_log` records every executed action. The demo accounts reset on each visit, the tickets and the log don't.
+
 ## Observability
 
-Each turn is a trace of spans: `guard.classify`, `llm.plan` ×N, `tool.*`, `guard.grounding`. Each span records latency, provider/model, tokens in/out, estimated cost, fallback attempts, and the full prompt/output (truncated). Spans stream to the drawer as they finish and are stored in the `runs` table, so the drawer survives a reload. Cost uses list prices in `backend/app/llm/pricing.py`. On the free tiers the real cost is $0, and the estimate shows what the same traffic would cost on a paid plan.
+Every turn is a trace: classifier, each planning call, each tool call, and the grounding check. Each span shows latency, model, tokens, estimated cost and its prompt. Traces stream into the drawer live and are saved in Postgres. Cost uses list prices: the free tiers cost $0, so the number shows what this would cost on a paid plan.
 
 ---
 
 ## Key trade-offs
 
-| Decision | Alternative | Why |
+| Decision | Instead of | Why |
 |---|---|---|
-| Hand-written state machine | LangGraph / Mastra | Transparency and testability. The README table above maps it 1:1 to a graph. |
-| **Verify, then send** the answer | Stream tokens as generated | The answer is grounding-checked *before* the customer sees it, so there's never a retraction. Perceived latency is covered by live step events. Cost: the answer appears all at once. |
-| Cascaded voice (VAD → Whisper → agent → TTS) | Realtime speech-to-speech | One agent and one set of guardrails for both modalities, free, explicit barge-in. Cost: higher latency. |
-| pgvector in Postgres | Pinecone / Qdrant | One database for vectors, sessions, transcripts and traces, and hybrid search in one SQL query. At this scale (dozens of chunks) a dedicated vector DB adds a service without adding capability. |
-| Local embeddings (bge-small) | Embedding API | No key, no quota, deterministic, fast for short queries. Cost: about 130 MB RAM and a bigger image. |
-| Policy rules in code, duplicated from docs | Let the LLM read the policy and decide | Money-moving decisions must be deterministic and testable. The docs explain, the code decides. Cost: two places to update. |
-| Sliding transcript window (16 msgs) | Summarisation memory | Durable facts live in `SessionState`, so the window only carries conversational context. Summarisation is the next step for long sessions. |
-| Mock CRM in memory | Real tables | Enough for a demo. State resets on restart. |
+| Hand-written state machine | LangGraph | Easy to read and test, and no extra dependency. |
+| Check the answer, then send it | Streaming tokens | You never see an answer that later gets taken back. The live steps cover the wait. |
+| Business rules in code | Letting the LLM decide from the docs | Anything that moves money has to be deterministic and testable. |
+| Replies to account actions built from the tool result | An LLM draft | Correct by construction, and fewer calls against free-tier rate limits. |
+| Cascaded voice | A realtime voice API | Free, one set of guardrails for chat and voice. Costs about 1 to 2 s per turn. |
+| pgvector in the same Postgres | A vector database | One database for everything. With a few dozen chunks, a separate service adds nothing. |
+| Local embeddings | An embedding API | No key and no quota. Costs about 130 MB of RAM. |
 
 ## What I'd do next
 
-- An agent-level eval suite with a real LLM: scripted multi-turn scenarios (refund happy path, past-due refusal, injection attempts) scored on tool sequence and outcome.
-- Stream verified answers sentence by sentence (verify each sentence as it completes) to cut voice latency.
-- Rerank the top 8 with a cross-encoder, and add a summarisation memory for long sessions.
-- Auth on the API, per-session rate limiting, and PII redaction in stored traces.
+- An end-to-end eval with a real LLM: scripted conversations scored on tool sequence and outcome.
+- Sentence-by-sentence verified streaming, to cut voice latency.
+- A reranker, auth and rate limits on the API, and PII redaction in stored traces.
 
 ---
 
-## Running locally
+## Try it
 
-Prerequisites: Python 3.11+, Node 20+, Docker (or any Postgres 15+ with pgvector).
+| Login | PIN | Plan | Try |
+|---|---|---|---|
+| alice@example.com | 1234 | Pro monthly | refund, cancel, downgrade |
+| bob@example.com | 2345 | Free | upgrade to Pro |
+| carol@example.com | 3456 | Enterprise | contract rules |
+| dan@example.com | 4567 | Pro, past due | what's blocked and why |
+| erin@example.com | 5678 | Pro annual | prorated refund |
+| frank@example.com | 6789 | Pro, expired | reactivation |
+
+Sample tickets: verify as Alice and say "I have ticket ESC-100101" to resume it. Quote ESC-200201 (Bob's ticket) and you'll get "isn't on your account".
+
+---
+
+## Run locally
+
+You need Python 3.11+, Node 20+ and Docker (or any Postgres with pgvector).
 
 ```bash
-# 1. Database
 docker compose up -d db
 
-# 2. Backend
 cd backend
 python -m venv .venv && source .venv/bin/activate
 pip install -r requirements-dev.txt
-cp .env.example .env            # add GROQ_API_KEY and GEMINI_API_KEY
-python -m app.rag.ingest --strategy all   # downloads the embedding model on first run (~70 MB)
+cp .env.example .env              # add GROQ_API_KEY
+python -m app.rag.ingest --strategy all
 uvicorn app.main:app --reload --port 8000
 
-# 3. Frontend
 cd ../frontend
 cp .env.example .env.local
-npm install && npm run dev      # http://localhost:3000
+npm install && npm run dev        # http://localhost:3000
 ```
 
-### Tests and evals
+### Tests and eval
 
 ```bash
 cd backend
-createdb support_test   # or any disposable database with pgvector available
+createdb support_test
 TEST_DATABASE_URL=postgresql://postgres:postgres@localhost:5432/support_test pytest -q
 python -m evals.retrieval_eval
 ```
 
-The 20 tests need **no API keys**: they run the real agent loop, tools, retrieval and Postgres against a scripted OpenAI-compatible fake (`httpx.MockTransport`) and an offline hash embedder (`EMBED_MODEL=hash`). They cover the multi-step tool chain, forced retrieval, invented-citation regeneration and escalation, verifier rejection, out-of-scope and injection handling, provider failover, total outage, cross-turn memory, the two-phase action confirmation, all refund and plan rules, and tool retry and failure.
+The 212 tests need no API keys. They run the real loop, tools, retrieval and Postgres against a scripted fake LLM and an offline embedder.
 
-## Deploying (free tiers)
+---
 
-1. **Neon**: create a project, then copy the connection string (`postgresql://...sslmode=require`). pgvector is available and the schema is created on startup (`CREATE EXTENSION IF NOT EXISTS vector`).
-2. **Render**: New → Web Service → your repo, **Root directory** `backend`, runtime **Docker**, instance type **Free**. Set the env vars from `backend/.env.example` (`DATABASE_URL`, `GROQ_API_KEY`, `GEMINI_API_KEY`, `CORS_ORIGINS=https://<your-app>.vercel.app`). The container re-ingests the policies on every start. Check `https://<api>.onrender.com/api/health`.
-3. **Vercel**: import the repo, **Root directory** `frontend`, env `NEXT_PUBLIC_API_URL=https://<api>.onrender.com`. Then add the Vercel URL to `CORS_ORIGINS` on Render.
+## Deploy
 
-Free Render services sleep after inactivity: open the app a minute before a demo.
+Do it in this order: database, then API, then UI, then come back to the API for CORS.
+
+### 1. Neon (database)
+
+1. Create a project at neon.com (the free plan is fine).
+2. Click **Connect**, leave **Connection pooling off**, and copy the connection string. It ends in `?sslmode=require`. The app has its own connection pool, so it uses the direct connection.
+3. That's it. The app creates the pgvector extension and its tables on first start.
+
+### 2. Render (API)
+
+1. **New → Web Service**, connect your GitHub repo.
+2. **Root Directory** `backend`, **Language** Docker, **Instance type** Free.
+3. **Environment variables:**
+   - `DATABASE_URL`: the Neon string
+   - `GROQ_API_KEY`: your key
+   - `CORS_ORIGINS`: `http://localhost:3000` for now, updated in step 4
+   - `OPENROUTER_API_KEY`: optional
+4. Under **Advanced**, set the **Health Check Path** to `/api/health`.
+5. Deploy. The first build takes a few minutes, because the embedding model is baked into the image. On every start, the container loads the policy docs into the database, then starts the API.
+6. **Check:** open `https://<your-api>.onrender.com/api/health`. You should see `"ok": true`, `"chunks"` above 0, and groq `"configured": true`.
+
+### 3. Vercel (UI)
+
+1. **Add New → Project**, import the same repo.
+2. **Root Directory** `frontend`. Vercel detects Next.js.
+3. **Environment variable:** `NEXT_PUBLIC_API_URL` = `https://<your-api>.onrender.com`, with no trailing slash.
+4. Deploy.
+
+### 4. Back to Render: CORS
+
+Set `CORS_ORIGINS` to your Vercel URL, e.g. `https://support-agent.vercel.app`, exactly as the browser shows it, with no trailing slash. To keep local dev working, use `https://support-agent.vercel.app,http://localhost:3000`. Save the change and let Render redeploy.
+
+### Check it works
+
+- Open the Vercel URL. The header says "Not verified", and **Demo accounts** lists the test logins.
+- Send `I'm alice@example.com, PIN 1234. Can I get a refund for my last charge?` You should see live steps and a refund proposal.
+- **Show traces** shows the spans with timings and tokens.
+- Click 📞 **Call**, allow the mic, and ask a question out loud.
+
+### Gotchas
+
+- **Cold start:** free Render services sleep after 15 minutes without traffic and take about a minute to wake. The UI shows "server waking up…". Open the app a minute before a demo.
+- **The mic needs HTTPS.** Browsers only allow microphone access on HTTPS or localhost. Vercel is HTTPS, so test voice there, not on a LAN IP.
+- **CORS errors in the browser console** almost always mean `CORS_ORIGINS` doesn't exactly match the page's origin. Vercel preview URLs are different origins too.
+- **`NEXT_PUBLIC_API_URL` is baked in at build time.** After changing it, redeploy on Vercel.
+- **Mixed content:** the API URL must be `https://`, or the browser blocks it.
+- **Model ids change.** If the health check is fine but chats fail with a 404 from Groq, set `GROQ_MODEL` / `GROQ_FAST_MODEL` to current ids.
+
+### Before you submit
+
+- [ ] `pytest` passes, and the eval table is pasted above
+- [ ] `RETRIEVAL_MIN_SIMILARITY` is set between the eval's "unanswerable max" and "answerable min"
+- [ ] The live URL works end to end, including a voice call
+- [ ] The demo and Loom links at the top are filled in
+- [ ] No `.env` file is committed (`git ls-files | grep -E '\.env$|\.env\.local$'` prints nothing)
+
+---
 
 ## Project layout
 
 ```
-backend/
-  app/
-    main.py              API: SSE chat, STT, sessions, interrupt, runs
-    agent/loop.py        the state machine
-    agent/tools.py       tools + policy layer (preconditions, business rules, two-phase actions)
-    agent/guardrails.py  classifier, citation check, grounding verifier
-    agent/prompts.py     all prompts in one place
-    agent/state.py       SessionState (durable) / TurnState (per run)
-    agent/crm.py         mock customer & billing backend
-    llm/client.py        OpenAI-compatible client: timeouts, retries, failover, circuit breaker, Whisper
-    rag/chunker.py       heading-aware chunker (+ fixed baseline)
-    rag/retriever.py     hybrid pgvector + full-text search with RRF
-    memory.py tracing.py chaos.py db.py config.py
-  data/policies/*.md     the knowledge base
-  data/customers.json    mock customers
-  evals/                 retrieval eval + question sets
-  tests/                 agent loop and policy tests (no keys needed)
-frontend/
-  components/SupportApp.tsx        turn orchestration, SSE handling, voice wiring
-  components/ObservabilityDrawer.tsx  traces, metrics, failure injection
-  lib/voice.ts                     VAD, WAV encoding, TTS with spoken-progress tracking, captions
-  lib/api.ts                       SSE client
+backend/app/
+  main.py            API: SSE chat, speech-to-text, sessions, traces
+  agent/loop.py      the state machine
+  agent/tools.py     tools and business rules
+  agent/guardrails.py  scope check, citation check, grounding judge
+  llm/client.py      retries, failover, circuit breaker, Whisper
+  rag/               chunker, ingest, hybrid retriever
+backend/data/        policy docs, demo customers, sample tickets
+backend/evals/       retrieval eval
+backend/tests/       tests (no keys needed)
+frontend/components/ chat, call bar, traces drawer
+frontend/lib/        SSE client, voice pipeline
+docs/LOOM_SCRIPT.md  walkthrough script
 ```

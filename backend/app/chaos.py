@@ -3,7 +3,7 @@
 Modes are set per session from the UI's "chaos" panel (or tests) and read through a ContextVar, so a
 failure injected for one session never leaks into another concurrent request.
 
-  llm_primary_down : the primary model returns 429          -> failover to the next target (gemini or groq fast model)
+  llm_primary_down : the primary model returns 429          -> failover to the next target (groq fast model, then openrouter if configured)
   llm_timeout      : the primary model times out            -> same path
   llm_all_down     : every provider fails                    -> graceful degraded reply + ticket
   tool_flaky       : first attempt of every tool call fails  -> automatic retry succeeds

@@ -17,6 +17,7 @@ by asking for the customer's email and PIN. Infrastructure failures are retried 
 from __future__ import annotations
 
 import asyncio
+import logging
 import math
 import random
 from datetime import date, timedelta
@@ -28,6 +29,8 @@ from app.agent import crm, guardrails
 from app.agent.state import SessionState, TurnState
 from app.config import get_settings
 from app.rag import retriever
+
+log = logging.getLogger("support_agent.tools")
 
 
 class Refused(Exception):
@@ -54,20 +57,30 @@ async def _simulated_latency():
 # ---------------------------------------------------------------- handlers
 
 async def verify_identity(args: dict, s: SessionState, t: TurnState) -> dict:
-    if s.verified_customer_id and (args.get("email") or "").strip().lower() == s.verified_email:
+    # Security: the email and PIN checked are the ones the customer typed (captured by code from their
+    # messages), never the model's arguments, so a hallucinated or example PIN can never verify anyone.
+    email, pin = s.offered_email, s.offered_pin
+    if s.verified_customer_id and (email or (args.get("email") or "").strip().lower()) == s.verified_email and not pin:
         return {"verified": True, "customer_id": s.verified_customer_id, "name": s.customer_name, "cached": True}
+    if not email or not pin:
+        missing = " and ".join(x for x, v in (("account email", email), ("4-digit PIN", pin)) if not v)
+        return {"verified": False, "attempt_counted": False,
+                "message": f"The customer hasn't given their {missing} yet. Ask for it. Never guess a PIN or use "
+                           "example values."}
     if s.verification_locked:
         raise Refused("Verification is locked after 3 failed attempts. Offer to escalate to a human agent.")
+    s.offered_pin = None   # one attempt per PIN the customer gives
     await _simulated_latency()
-    customer = crm.find_by_email(args.get("email", ""))
-    if not customer or str(args.get("pin", "")).strip() != customer["pin"]:
+    customer = crm.find_by_email(email)
+    if not customer or pin != customer["pin"]:
         s.failed_verifications += 1
         left = max(0, 3 - s.failed_verifications)
         return {"verified": False, "attempts_left": left,
                 "message": "Email and PIN do not match." if left else "Verification locked."}
     s.verified_customer_id, s.customer_name = customer["customer_id"], customer["name"]
     s.verified_email = customer["email"]
-    s.account_loaded, s.pending_action = False, None
+    held = s.pending_action if (s.pending_action or {}).get("awaiting_verification") else None
+    s.account_loaded, s.pending_action = False, held   # a ticket held for verification survives it
     return {"verified": True, "customer_id": customer["customer_id"], "name": customer["name"]}
 
 
@@ -154,13 +167,13 @@ def _check_eligibility(action: str, c: dict, target_tier: str | None) -> tuple[s
     tier, status, lc = c["tier"], c["contract_status"], c.get("last_charge")
     if action == "refund_last_charge":
         if tier == "free" or not lc:
-            raise Refused("Free plan accounts have no charges to refund (Refund Policy > Free plan).")
+            raise Refused("Nothing to do: there are no charges on this account, so there's nothing to refund.")
         if tier == "enterprise":
             raise Refused("Enterprise refunds and credits are handled by the account manager, not support.")
         if status == "past_due":
             raise Refused("Account is past due: refunds are not possible until the balance is settled.")
         if lc.get("refunded"):
-            raise Refused("The most recent charge has already been refunded.")
+            raise Refused("Already done: the most recent charge has already been refunded.")
         if c["billing"] == "monthly":
             if lc["days_ago"] > 14:
                 raise Refused(f"Monthly charge is {lc['days_ago']} days old; the refund window is 14 days.")
@@ -176,7 +189,7 @@ def _check_eligibility(action: str, c: dict, target_tier: str | None) -> tuple[s
         if target_tier not in ("free", "pro", "enterprise"):
             raise Refused("change_plan needs target_tier: free, pro or enterprise.")
         if target_tier == tier:
-            raise Refused(f"The account is already on {tier}.")
+            raise Refused(f"Nothing to do: the account is already on {tier.title()}.")
         if tier == "enterprise":
             raise Refused("Enterprise plan changes go through the account manager.")
         if status == "past_due" and target_tier != "free":
@@ -184,7 +197,11 @@ def _check_eligibility(action: str, c: dict, target_tier: str | None) -> tuple[s
         if target_tier == "enterprise":
             return "Create a sales handoff for an Enterprise upgrade (an account executive replies within 2 business days)", {"handoff": True}
         if target_tier == "pro":
-            return "Upgrade to Pro immediately (first charge today)", {"new_tier": "pro"}
+            price = crm.PRO_SEAT_MONTHLY * c["seats"]
+            return (f"Upgrade to Pro immediately (first monthly charge of ${price:.2f} today for {c['seats']} seats)",
+                    {"new_tier": "pro", "first_charge": price})
+        if c.get("scheduled_change") == "downgrade to free at period end":
+            raise Refused(f"Already done: a downgrade to Free is already scheduled for the end of the billing period{_period_end(c)}.")
         return (f"Downgrade to Free at the end of the current billing period{_period_end(c)} (no partial refund)",
                 {"scheduled_change": "downgrade to free at period end", "effective_date": _period_end(c, raw=True)})
     if action == "reactivate_subscription":
@@ -192,17 +209,20 @@ def _check_eligibility(action: str, c: dict, target_tier: str | None) -> tuple[s
             raise Refused("Past-due accounts cannot be reactivated until the balance is paid: update the card under "
                           "Settings > Billing.")
         if status not in ("expired", "cancelled"):
-            raise Refused(f"The subscription is {status}; there is nothing to reactivate.")
+            raise Refused(f"Nothing to do: the subscription is {status}, so there is nothing to reactivate.")
         price = (lc or {}).get("amount")
         cost = f" (${price:.2f}/{'month' if c['billing'] == 'monthly' else 'year'}, first charge today)" if price else ""
         return f"Reactivate {tier.title()} immediately{cost}", {"reactivate": True}
     if action == "cancel_subscription":
         if tier == "free":
-            raise Refused("Free plans have no subscription to cancel.")
+            raise Refused("Nothing to do: the Free plan has no subscription to cancel.")
         if tier == "enterprise":
             raise Refused("Enterprise contracts cannot be cancelled by support; route to the account manager.")
         if status in ("expired", "cancelled"):
             raise Refused("The subscription is already expired or cancelled.")
+        if c.get("scheduled_change") == "cancel at period end":
+            # Executed actions change the account; a repeat request is answered from that state, not re-proposed.
+            raise Refused(f"Already done: your cancellation is already scheduled for the end of the billing period{_period_end(c)}.")
         return (f"Cancel Pro at the end of the current billing period{_period_end(c)} (no automatic refund)",
                 {"scheduled_change": "cancel at period end", "effective_date": _period_end(c, raw=True)})
     raise Refused(f"Unknown action {action}.")
@@ -243,6 +263,12 @@ async def execute_action(args: dict, s: SessionState, t: TurnState) -> dict:
     if "new_tier" in effect:
         customer["tier"] = effect["new_tier"]
         s.tier = effect["new_tier"]
+    if effect.get("first_charge"):
+        # Free -> Pro creates a real charge dated today, so billing history and the 14-day refund rule see it.
+        customer.update(billing="monthly", contract_status="active", renews_in_days=30,
+                        last_charge={"amount": effect["first_charge"], "currency": "USD", "days_ago": 0,
+                                     "refunded": False, "first": True})
+        s.contract_status = "active"
     if effect.get("reactivate"):
         customer["contract_status"] = "active"
         customer["renews_in_days"] = 30 if customer.get("billing") == "monthly" else 365
@@ -252,6 +278,11 @@ async def execute_action(args: dict, s: SessionState, t: TurnState) -> dict:
     if "scheduled_change" in effect:
         customer["scheduled_change"] = effect["scheduled_change"]
     confirmation = crm.new_id("ACT")
+    try:
+        from app import memory
+        await memory.log_action(confirmation, s, action, summary)
+    except Exception as e:   # noqa: BLE001 - the action happened; the audit row is best-effort
+        log.warning("could not write action log for %s: %s", confirmation, e)
     s.pending_action = None
     s.completed_actions.append({"action": action, "summary": summary, "confirmation": confirmation})
     t.completed_actions.append({"summary": summary, "confirmation_id": confirmation})
@@ -277,9 +308,30 @@ async def escalate_to_human(args: dict, s: SessionState, t: TurnState) -> dict:
         t.proposals.append({"summary": summary})
         return {"status": "confirmation_required", "proposal": summary,
                 "instruction": "Offer this to the customer and ask if they want it. Do not say a ticket exists."}
+    if not s.verified_customer_id:
+        # Every ticket belongs to a customer (that's how the specialist follows up, and how it can be looked up
+        # later). Unverified: hold the escalation and open it automatically as soon as they verify.
+        s.pending_action = {"action": "escalate", "target_tier": None, "awaiting_verification": True,
+                            "summary": f"Open a ticket for a human specialist about: {reason[:120]}",
+                            "reason": reason, "details": (args.get("summary") or reason)[:500],
+                            "proposed_in_run": t.run_id}
+        return {"status": "verification_required",
+                "instruction": "Tickets are tied to a customer account. Ask for their account email and 4-digit PIN; "
+                               "the ticket is opened automatically once they are verified. Do not say a ticket exists."}
     await _simulated_latency()
     ticket = crm.new_id("ESC")
     s.tickets.append(ticket)
+    # Persist it so the customer can ask about it later, from a new session. An action that was waiting for
+    # confirmation (e.g. "cancel Pro" when the outage hit) is kept with it, so it can be offered again.
+    # (args["_carry"] is set only by code, e.g. the outage path, which derives it from the customer's words.)
+    carried = args.get("_carry") or (pending if pending and pending.get("action") != "escalate" else None)
+    try:
+        from app import memory
+        await memory.save_ticket(ticket, s, reason, (args.get("summary") or reason)[:500],
+                                 {k: v for k, v in carried.items() if k != "proposed_in_run"} if carried else None,
+                                 session_id=t.session_id)
+    except Exception as e:   # noqa: BLE001 - the ticket still exists for this conversation
+        log.warning("could not persist ticket %s: %s", ticket, e)
     if pending.get("action") == "escalate":
         s.pending_action = None
     t.escalated = True
@@ -333,17 +385,10 @@ TOOLS: dict[str, Tool] = {t.name: t for t in [
 
 
 def tool_schemas(s: SessionState | None = None, message: str = "") -> list[dict]:
-    """Tools offered to the model this step. Identity and account are cached in session state, so once they
-    are known the model is not offered verify_identity / get_account again (saves an LLM step per turn),
-    unless the customer gives a different email (switching accounts)."""
-    hide: set[str] = set()
-    if s and s.verified_customer_id:
-        emails = {e.lower() for e in guardrails.EMAIL_ANY_RE.findall(message or "")}
-        if not emails or emails == {s.verified_email}:
-            hide.add("verify_identity")
-        if s.account_loaded:
-            hide.add("get_account")
-    return [t.schema() for t in TOOLS.values() if t.name not in hide]
+    """Tools offered to the model: always the full set. Hiding tools once they were "not needed" made Groq
+    reject turns with HTTP 400 when the model still called one ("tool ... was not in request.tools").
+    Repeated calls are cheap instead: verify_identity / get_account answer from session state."""
+    return [t.schema() for t in TOOLS.values()]
 
 
 async def run_tool(name: str, args: dict, s: SessionState, t: TurnState) -> tuple[str, dict, int]:

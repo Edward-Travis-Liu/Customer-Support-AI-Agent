@@ -58,6 +58,36 @@ CREATE TABLE IF NOT EXISTS runs (
     created_at   TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS runs_session_idx ON runs (session_id, created_at);
+
+-- Escalation tickets outlive sessions: a customer who got a ticket during an outage can come back later, in a
+-- new session, and ask about it. Not tied to sessions(id) on purpose.
+CREATE TABLE IF NOT EXISTS tickets (
+    id             TEXT PRIMARY KEY,
+    customer_id    TEXT,
+    email          TEXT,
+    reason         TEXT NOT NULL,
+    summary        TEXT NOT NULL,
+    pending_action JSONB,
+    status         TEXT NOT NULL DEFAULT 'open',
+    created_at     TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS tickets_customer_idx ON tickets (customer_id, created_at);
+-- Snapshot of the conversation when the ticket was opened, so a later session can recall what was discussed.
+ALTER TABLE tickets ADD COLUMN IF NOT EXISTS transcript JSONB;
+
+-- Append-only audit log of executed account actions (refunds, plan changes, cancellations, reactivations,
+-- sales handoffs). The demo accounts themselves stay per-session in memory, so testers always start clean;
+-- this table is the durable record of what the agent actually did.
+CREATE TABLE IF NOT EXISTS action_log (
+    id           BIGSERIAL PRIMARY KEY,
+    confirmation TEXT NOT NULL,
+    customer_id  TEXT NOT NULL,
+    email        TEXT,
+    action       TEXT NOT NULL,
+    details      TEXT NOT NULL,
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS action_log_customer_idx ON action_log (customer_id, created_at);
 """
 
 log = logging.getLogger("support_agent.db")

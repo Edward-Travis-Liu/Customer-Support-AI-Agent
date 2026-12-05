@@ -12,7 +12,7 @@ def turn(run="run_a", msg="test"):
 
 
 async def verified(email, pin):
-    s = SessionState()
+    s = SessionState(offered_email=email, offered_pin=pin)     # as captured by code from the customer's message
     status, result, _ = await run_tool("verify_identity", {"email": email, "pin": pin}, s, turn())
     assert status == "ok" and result["verified"]
     await run_tool("get_account", {}, s, turn())
@@ -25,12 +25,22 @@ async def test_account_requires_verification():
 
 
 async def test_wrong_pin_counts_and_locks():
-    s = SessionState()
+    s = SessionState(offered_email="alice@example.com")
     for _ in range(3):
+        s.offered_pin = "0000"
         _, result, _ = await run_tool("verify_identity", {"email": "alice@example.com", "pin": "0000"}, s, turn())
         assert result["verified"] is False
+    s.offered_pin = "1234"
     status, _, _ = await run_tool("verify_identity", {"email": "alice@example.com", "pin": "1234"}, s, turn())
     assert status == "refused" and s.verified_customer_id is None
+
+
+async def test_model_supplied_pin_never_verifies_and_costs_no_attempt():
+    # The customer typed only their email; the model "fills in" the demo PIN. Code ignores the model's PIN.
+    s = SessionState(offered_email="alice@example.com")
+    _, result, _ = await run_tool("verify_identity", {"email": "alice@example.com", "pin": "1234"}, s, turn())
+    assert result["verified"] is False and result["attempt_counted"] is False
+    assert s.verified_customer_id is None and s.failed_verifications == 0
 
 
 async def test_action_is_two_phase_and_cannot_self_confirm():

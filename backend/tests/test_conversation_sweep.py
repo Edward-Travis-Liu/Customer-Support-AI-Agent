@@ -26,11 +26,12 @@ class Convo:
         self.sid = f"sweep_{uuid.uuid4().hex[:10]}"
         self.outcomes: list[str] = []
 
-    async def say(self, message, plan=(), **kw):
+    async def say(self, message, plan=(), mode="chat", **kw):
         fake = FakeLLM(plan=list(plan), **kw)
-        answer, steps, events, _ = await run(fake, message, session_id=self.sid)
+        answer, steps, events, _ = await run(fake, message, session_id=self.sid, mode=mode)
         self.outcomes.append(answer["outcome"])
         self.last_fake = fake
+        self.last_answer = answer
         return answer, steps
 
     async def login(self, email="alice@example.com", pin="1234"):
@@ -143,7 +144,9 @@ async def test_refusals_are_explained_not_escalated(email, pin, args, reason, ve
         completion("Sorry, I can't do that for your account right now.")],
         verify={"supported": verifier_ok, "unsupported_claims": [] if verifier_ok else ["x"]})
     assert answer["outcome"] == "answered" and "ESC-" not in answer["text"]
-    if not verifier_ok:
+    if not verifier_ok and reason == "no subscription":    # nothing to do: a plain fact, no human offer
+        assert answer["text"].startswith("The Free plan has no subscription") and "human" not in answer["text"]
+    elif not verifier_ok:
         assert answer["text"].startswith("I'm not able to do that") and reason in answer["text"]
 
 
@@ -263,14 +266,14 @@ async def test_account_status_question_with_policy_hungry_classifier_is_not_clar
 
 # ---------------------------------------------------------------- refund flow from manual testing (fix8)
 
-async def test_verified_session_is_not_re_verified_and_tools_are_trimmed():
+async def test_verified_session_gets_full_tool_list_and_account_in_prompt():
     c = Convo()
     await c.login()
     await c.say("what plan am I on?", [completion("You're on Pro monthly.")],
                 classify={"in_scope": True, "requires_policy": False, "intent": "account", "injection": False})
     plan_call = c.planning_calls()[0][1]
     offered = {t["function"]["name"] for t in plan_call["tools"]}
-    assert "verify_identity" not in offered and "get_account" not in offered
+    assert {"verify_identity", "get_account"} <= offered        # never hidden: Groq 400s on calls to hidden tools
     assert "Current account record" in plan_call["messages"][0]["content"]
 
 
@@ -376,3 +379,378 @@ async def test_proposal_turn_uses_only_classifier_and_one_planning_call():
     answer, _ = await c.say("i want a refund", [completion(tool_calls=[("execute_action", {"action": "refund_last_charge"})])])
     assert len(c.planning_calls()) == 1 and len(c.last_fake.calls) == 2      # classifier + 1 plan, no verifier
     assert "Reply yes to confirm" in answer["text"] and "[refund-policy#" in answer["text"]
+
+
+async def test_hold_keeps_proposal_open_without_llm_or_clarify():
+    c = Convo()
+    await c.login()
+    await c.propose(ACTIONS["refund"][0])
+    answer, _ = await c.say("Oh, wait a minute, wait a minute.", mode="voice")
+    assert answer["text"].startswith("Sure, take your time") and c.last_fake.calls == []
+    assert answer["session"]["pending_action"] is not None           # still confirmable by the next message
+    answer, _ = await c.say("yes")
+    assert answer["text"].startswith("Done:") and "clarify" not in c.outcomes
+
+
+async def test_spoken_email_and_pin_verify_in_voice_mode():
+    c = Convo()
+    answer, _ = await c.say("It's Alice at example dot com. The pin is one two three four.", mode="voice")
+    assert answer["session"]["verified_customer_id"] == "cus_alice" and c.last_fake.calls == []   # verified in code
+    assert answer["text"].startswith("Thanks, Alice, you're verified") and "offered_pin" not in answer["session"]
+
+
+async def test_email_without_pin_never_verifies_even_if_model_invents_pin():
+    c = Convo()
+    answer, _ = await c.say("Hi, I'm Alice at example.com.", mode="voice")
+    assert "4-digit support PIN" in answer["text"] and answer["session"]["verified_customer_id"] is None
+    # the model tries to verify with the demo PIN it was never given
+    answer, _ = await c.say("I will cancel my subscription.", [
+        completion(tool_calls=[("verify_identity", {"email": "alice@example.com", "pin": "1234"})]),
+        completion("I need your 4-digit PIN first.")], mode="voice",
+        classify={"in_scope": True, "requires_policy": False, "intent": "cancel", "injection": False})
+    assert answer["session"]["verified_customer_id"] is None and answer["session"]["failed_verifications"] == 0
+    answer, _ = await c.say("the pin is 1234", mode="voice")      # PIN in a later turn completes the pair
+    assert answer["session"]["verified_customer_id"] == "cus_alice"
+
+
+async def test_repeat_previous_message_across_chat_and_voice():
+    c = Convo()
+    await c.say("hi how are you im bob", [completion("Hi Bob! How can I help?")],
+                classify={"in_scope": True, "requires_policy": False, "intent": "greeting", "injection": False})
+    answer, _ = await c.say("Hi, could you just repeat what did I say in last sentence?", mode="voice")
+    assert answer["text"] == 'You said: "hi how are you im bob"' and c.last_fake.calls == []
+
+
+async def test_degraded_mode_reuses_one_outage_ticket():
+    import re as _re
+    c = Convo()
+    await c.login()
+    first, _, _, _ = await run(FakeLLM(plan=[]), "why is my bill weird", session_id=c.sid, modes=["llm_all_down"])
+    second, _, _, _ = await run(FakeLLM(plan=[]), "hello??", session_id=c.sid, modes=["llm_all_down"])
+    t1 = _re.search(r"ESC-\d+", first["text"]).group(0)
+    assert f"your ticket {t1} is already open" in second["text"] and len(second["session"]["tickets"]) == 1
+
+
+async def test_voice_housekeeping_after_action_needs_no_llm():
+    c = Convo()
+    await c.login()
+    await c.propose(ACTIONS["refund"][0])
+    answer, _ = await c.say("Do it now, do it now.", mode="voice")
+    assert answer["text"].startswith("Done:")
+    code = answer["text"].split("confirmation ")[1].split(")")[0]
+    for msg, start in [("Okay, okay, that's fine.", "Great, that's all taken care of"),
+                       ("Could you give me the confirmation code, please?", "Here you go"),
+                       ("Shut up, shut up.", "Okay, I'll stop"),
+                       ("Okay, there are nothing you can help me.", "Thanks for contacting support")]:
+        answer, _ = await c.say(msg, mode="voice")
+        assert answer["text"].startswith(start) and c.last_fake.calls == [], msg
+        if start == "Here you go":
+            assert code in answer["text"]
+    assert "escalated" not in c.outcomes and "out_of_scope" not in c.outcomes
+
+
+async def test_forget_about_it_drops_offer():
+    c = Convo()
+    await c.login()
+    await c.say("please do this for me", [completion(tool_calls=[("escalate_to_human", {"reason": "upset"})]),
+                                         completion("Shall I open a ticket?")])
+    assert c.outcomes[-1] != "escalated"
+    answer, _ = await c.say("forget about it.", mode="voice")
+    assert answer["session"]["pending_action"] is None and c.last_fake.calls == []
+
+
+async def test_filler_yes_confirms_in_voice():
+    c = Convo()
+    await c.login()
+    await c.propose(ACTIONS["cancel"][0])
+    answer, _ = await c.say("Sure, definitely do it.", mode="voice")
+    assert answer["text"].startswith("Done:") and c.last_fake.calls == []
+
+
+async def test_end_voice_by_voice_without_llm():
+    c = Convo()
+    await c.login()
+    fake = FakeLLM(plan=[])
+    answer, _, events, _ = await run(fake, "Got it. Stop the voice now.", session_id=c.sid, mode="voice")
+    assert answer["end_voice"] is True and answer["text"].startswith("Okay, turning voice off") and fake.calls == []
+    answer, _, _, _ = await run(FakeLLM(plan=[]), "that's all, bye", session_id=c.sid, mode="voice")
+    assert answer["end_voice"] is True and answer["text"].startswith("Thanks for contacting")
+    answer, _, _, _ = await run(FakeLLM(plan=[completion("Voice is controlled by the mic button.")],
+                                        classify={"in_scope": True, "requires_policy": False, "intent": "t",
+                                                  "injection": False}),
+                                "stop the voice", session_id=c.sid, mode="chat")   # typed chat: normal turn
+    assert answer["end_voice"] is False
+
+
+@pytest.mark.parametrize("name,ask", [("cancel", {"action": "cancel_subscription"}),
+                                      ("refund", {"action": "refund_last_charge"}),
+                                      ("downgrade", {"action": "change_plan", "target_tier": "free"})])
+async def test_repeat_request_after_done_is_not_reproposed(name, ask):
+    c = Convo()
+    await c.login()
+    await c.propose(ask)
+    answer, _ = await c.say("Ah, looks fine to me.", mode="voice")
+    assert answer["text"].startswith("Done:")
+    answer, _ = await c.say("I want to do that again", [completion(tool_calls=[("execute_action", ask)])])
+    assert "already" in answer["text"] and "No further action is needed" in answer["text"]
+    assert answer["session"]["pending_action"] is None and "human" not in answer["text"].lower()
+
+
+async def test_garbled_voice_transcript_is_not_out_of_scope():
+    c = Convo()
+    answer, _ = await c.say("Uh, I'll throw you far.", mode="voice",
+                            classify={"in_scope": False, "requires_policy": False, "intent": "", "injection": False})
+    assert answer["text"].startswith("Sorry, I didn't catch that") and "out_of_scope" not in c.outcomes
+
+
+@pytest.mark.parametrize("msg", ["I want log out.", "please sign me out", "logout"])
+async def test_logout_clears_identity_in_code(msg):
+    c = Convo()
+    await c.login()
+    await c.propose(ACTIONS["refund"][0])
+    fake = FakeLLM(plan=[])
+    answer, _, _, _ = await run(fake, msg, session_id=c.sid, mode="voice", modes=["tool_down"])
+    assert answer["text"].startswith("Done: I've signed you out") and fake.calls == []
+    assert answer["session"]["verified_customer_id"] is None and answer["session"]["pending_action"] is None
+
+
+async def test_demo_accounts_are_isolated_per_session():
+    a = Convo()
+    await a.login()
+    await a.propose(ACTIONS["refund"][0])
+    await a.say("yes")
+    assert crm.get("cus_alice")["last_charge"].get("refunded")
+    b = Convo()                                   # another reviewer on the same public demo
+    await b.login()
+    assert not crm.get("cus_alice")["last_charge"].get("refunded")
+
+
+UNCLEAR = {"in_scope": True, "requires_policy": False, "intent": "unclear", "injection": False, "clear": False}
+
+
+async def test_voice_fragments_never_escalate_and_keep_proposal():
+    c = Convo()
+    await c.login()
+    await c.propose(ACTIONS["cancel"][0])
+    for fragment in ["I have provided the", "I was", "processing"]:
+        answer, _ = await c.say(fragment, mode="voice", classify=UNCLEAR)
+        assert answer["text"].startswith("Sorry, I didn't catch that") and "Earlier I offered to cancel Pro" in answer["text"]
+    assert "escalated" not in c.outcomes and answer["session"]["tickets"] == []
+    answer, _ = await c.say("yes")
+    assert answer["text"].startswith("Done:")
+
+
+async def test_quoted_ticket_ids_are_looked_up_not_escalated():
+    c = Convo()
+    await c.login()
+    await c.propose(ACTIONS["cancel"][0])
+    answer, _ = await c.say("Yeah, I want to keep processing that, it's ESC 1111111.", mode="voice")
+    assert "couldn't find ticket ESC-1111111" in answer["text"] and "Earlier I offered to cancel Pro" in answer["text"]
+    assert c.last_fake.calls == []
+    answer, _ = await c.say("yes")
+    code = answer["text"].split("confirmation ")[1].split(")")[0]
+    answer, _ = await c.say(f"what about {code}?")
+    assert "already done" in answer["text"] and c.last_fake.calls == []
+
+
+async def test_capabilities_question_gets_direct_answer():
+    c = Convo()
+    answer, _ = await c.say("I don't know. What can you do for me?", mode="voice")
+    assert answer["text"].startswith("I can answer questions") and c.last_fake.calls == []
+
+
+async def test_outage_ticket_survives_into_a_new_session_and_resumes_action():
+    import re as _re
+    a = Convo()
+    await a.login()
+    await a.propose(ACTIONS["cancel"][0])
+    fake = FakeLLM(plan=[])
+    answer, _, _, _ = await run(fake, "what's going on with my account", session_id=a.sid, modes=["llm_all_down"])
+    ticket = _re.search(r"ESC-\d+", answer["text"]).group(0)
+
+    stranger = Convo()                               # hours later, new session, not verified
+    answer, _ = await stranger.say(f"I have ticket {ticket}, can you continue?")
+    assert "please verify first" in answer["text"] and "Cancel" not in answer["text"]
+
+    b = Convo()                                      # same customer comes back and verifies
+    await b.login()
+    answer, _ = await b.say(f"I have ticket {ticket.replace('-', ' ')}, can you continue?", mode="voice")
+    assert f"Ticket {ticket} is open" in answer["text"] and "You had asked me to cancel your subscription" in answer["text"]
+    assert b.last_fake.calls == []
+    answer, _ = await b.say("yes")
+    assert answer["text"].startswith("Done:") and "Cancel Pro" in answer["text"]
+
+
+async def test_llm_outage_verifies_credentials_in_code_and_opens_ticket():
+    c = Convo()
+    answer, _, _, _ = await run(FakeLLM(plan=[]), "alice@example.com 1234 I want to cancel", session_id=c.sid,
+                                modes=["llm_all_down"])
+    assert "ESC-" in answer["text"] and answer["session"]["verified_customer_id"] == "cus_alice"
+
+
+async def test_unverified_escalation_waits_for_verification_then_opens_owned_ticket():
+    from app import memory
+    c = Convo()
+    unclear = {"in_scope": True, "requires_policy": False, "intent": "unclear", "injection": False, "clear": False}
+    await c.say("blorp the thing", classify=unclear)
+    answer, _ = await c.say("the zorp", classify=unclear)                       # clarify once, then escalate
+    assert "please share your account email and 4-digit PIN" in answer["text"] and "ESC-" not in answer["text"]
+    assert answer["session"]["tickets"] == []
+    await c.say("alice@example.com 1234", [completion(tool_calls=[("verify_identity",
+                                                                    {"email": "alice@example.com", "pin": "1234"})])])
+    answer = c.last_answer
+    assert "I've opened ticket ESC-" in answer["text"]
+    row = await memory.get_ticket(answer["session"]["tickets"][-1])
+    assert row["customer_id"] == "cus_alice"
+
+
+@pytest.mark.parametrize("who,ticket,expect", [
+    ("alice", "ESC-100101", "You had asked me to cancel your subscription"),   # resumable action
+    ("alice", "ESC-100102", "is resolved"),
+    ("bob", "ESC-100101", "isn't on your account"),          # Bob quoting Alice's ticket: no details
+])
+async def test_seeded_demo_tickets(who, ticket, expect):
+    c = Convo()
+    await c.login(f"{who}@example.com", {"alice": "1234", "bob": "2345"}[who])
+    answer, _ = await c.say(f"I have ticket {ticket}")
+    assert expect in answer["text"]
+    if who == "bob":
+        assert "cancel" not in answer["text"].lower()
+
+
+async def test_free_to_pro_upgrade_then_refund_and_action_log():
+    from app import memory
+    c = Convo()
+    await c.login("bob@example.com", "2345")
+    _, steps = await c.propose({"action": "change_plan", "target_tier": "pro"})
+    answer, _ = await c.say("yes")
+    assert answer["text"].startswith("Done: Upgrade to Pro") and "$36.00" in answer["text"]
+    bob = crm.get("cus_bob")
+    assert bob["tier"] == "pro" and len(crm.billing_history(bob)) == 1     # one new charge, dated today
+    _, steps = await c.propose({"action": "refund_last_charge"})
+    assert any("Full refund of $36.00" in s.get("detail", "") for s in steps)
+    answer, _ = await c.say("yes")
+    assert answer["text"].startswith("Done: Full refund of $36.00")
+    log = [r for r in await memory.actions_for("cus_bob") if r["email"] == "bob@example.com"]
+    assert [r["action"] for r in log[-2:]] == ["change_plan", "refund_last_charge"]
+    assert all(r["confirmation"].startswith("ACT-") for r in log)
+
+
+async def test_changes_read_back_in_same_session_and_new_session_starts_from_seed():
+    c = Convo()
+    await c.login("bob@example.com", "2345")
+    await c.propose({"action": "change_plan", "target_tier": "pro"})
+    await c.say("yes")
+    answer, _ = await c.say("what's my plan and billing now?", [completion("You're on Pro.")],
+                            classify={"in_scope": True, "requires_policy": False, "intent": "account", "injection": False})
+    system = c.planning_calls()[0][1]["messages"][0]["content"]
+    assert '"tier": "pro"' in system and '"amount": 36.0' in system          # the model sees the changed account
+    assert answer["session"]["tier"] == "pro"
+
+    fresh = Convo()                                                         # a new visit: identical seed data
+    await fresh.login("bob@example.com", "2345")
+    assert crm.get("cus_bob")["tier"] == "free" and crm.get("cus_bob")["last_charge"] is None
+
+
+async def test_cancel_and_refund_are_both_handled_one_yes_each():
+    c = Convo()
+    await c.login("bob@example.com", "2345")
+    await c.propose({"action": "change_plan", "target_tier": "pro"})
+    answer, _ = await c.say("I mean, okay, do it.", mode="voice")
+    assert answer["text"].startswith("Done: Upgrade to Pro")
+    answer, _ = await c.say("Could I cancel it and request a refund?",
+                            [completion(tool_calls=[("execute_action", {"action": "cancel_subscription"})])])
+    assert "cancel Pro" in answer["text"] and "After that, I'll set up the refund" in answer["text"]
+    answer, _ = await c.say("yes")
+    assert answer["text"].startswith("Done: Cancel Pro") and "Next, I can full refund of $36.00" in answer["text"]
+    answer, _ = await c.say("yes")
+    assert answer["text"].startswith("Done: Full refund of $36.00")
+    assert crm.get("cus_bob")["last_charge"]["refunded"]
+
+
+async def test_refund_request_answered_in_prose_becomes_a_real_proposal():
+    c = Convo()
+    await c.login()
+    answer, steps = await c.say("Could I request a refund?", [completion("Sure, your refund will be issued shortly.")],
+                                classify={"in_scope": True, "requires_policy": False, "intent": "refund", "injection": False})
+    assert "will be issued" not in answer["text"] and "full refund of $96.00" in answer["text"]
+    assert answer["session"]["pending_action"]["action"] == "refund_last_charge"
+    assert not crm.get("cus_alice")["last_charge"].get("refunded")          # nothing executed without a yes
+
+
+async def test_model_verify_call_without_credentials_is_a_noop():
+    c = Convo()
+    answer, steps = await c.say("Could you do that for me?", [
+        completion(tool_calls=[("verify_identity", {"email": "alice@example.com", "pin": "1234"})]),
+        completion("Please share your account email and 4-digit PIN.")],
+        classify={"in_scope": True, "requires_policy": False, "intent": "x", "injection": False})
+    step = next(s for s in steps if s.get("tool") == "verify_identity")
+    assert step["status"] == "skipped" and answer["session"]["failed_verifications"] == 0
+
+
+async def test_unsupported_do_it_for_me_gets_plain_cant_do(monkeypatch):
+    from app.config import get_settings
+    monkeypatch.setattr(get_settings(), "retrieval_min_similarity", 0.99)     # no confident policy match
+    c = Convo()
+    answer, _ = await c.say("Could you turn on 2FA for me now so I don't need to do it myself?", [
+        completion(tool_calls=[("search_policies", {"query": "2fa"})]), completion("Go to Settings.")],
+        classify={"in_scope": True, "requires_policy": True, "intent": "enable_2fa", "injection": False})
+    assert answer["text"].startswith("I'm not able to do that for you") and answer["outcome"] == "answered"
+
+
+async def test_refund_with_no_charges_is_a_plain_answer_not_a_ticket_offer():
+    c = Convo()
+    await c.login("bob@example.com", "2345")
+    answer, _ = await c.say("I want to request a refund.", [
+        completion(tool_calls=[("escalate_to_human", {"reason": "refund request with no charge"})])],
+        classify={"in_scope": True, "requires_policy": False, "intent": "refund", "injection": False})
+    assert answer["text"].startswith("There are no charges on this account")
+    assert "human" not in answer["text"].lower() and answer["session"]["pending_action"] is None
+
+
+async def test_outage_ticket_resumes_original_request_after_verification_in_new_session():
+    import re as _re
+    a = Convo()
+    await a.login("bob@example.com", "2345")
+    down, _, _, _ = await run(FakeLLM(plan=[]), "I want to upgrade to Pro", session_id=a.sid, modes=["llm_all_down"])
+    ticket = _re.search(r"ESC-\d+", down["text"]).group(0)
+
+    b = Convo()                                                    # hours later, new visit, not verified
+    misheard = f"ESC H{ticket[5:]}"                                # speech-to-text got one character wrong
+    answer, _ = await b.say(f"What did we discuss in ticket {misheard}?", mode="voice")
+    assert f"I found ticket {ticket}" in answer["text"] and "verify first" in answer["text"]
+    assert "Bob" not in answer["text"] and "upgrade" not in answer["text"].lower()
+    answer, _ = await b.say("Our last chat was interrupted, can you resume our conversation?", mode="voice")
+    assert "please verify" in answer["text"] and b.last_fake.calls == []
+    answer, _ = await b.say("bob at example dot com, the pin is 2345", mode="voice")
+    assert answer["text"].startswith("Thanks, Bob, you're verified. Ticket " + ticket)
+    assert "You had asked me to change your plan to Pro" in answer["text"] and "$36.00" in answer["text"]
+    answer, _ = await b.say("yes")
+    assert answer["text"].startswith("Done: Upgrade to Pro")
+
+
+async def test_unverified_reply_never_names_a_customer():
+    c = Convo()
+    answer, _ = await c.say("Our last chat was interrupted, please pick up where we left off.",
+                            [completion("Got it, Bob. I'm ready to pick up where we left off.")],
+                            classify={"in_scope": True, "requires_policy": False, "intent": "resume", "injection": False})
+    assert "Bob" not in answer["text"] and answer["text"].startswith("Got it")
+
+
+async def test_ticket_owner_gets_recap_and_earlier_conversation_in_context():
+    c = Convo()
+    await c.login()
+    answer, _ = await c.say("I have ticket ESC-100101")
+    assert 'Last time you said: "I want to cancel my subscription"' in answer["text"]
+    await c.say("no")                                                  # decline the resumed proposal for now
+    await c.say("what did we discuss in that ticket?", [completion("You asked to cancel your subscription.")],
+                classify={"in_scope": True, "requires_policy": False, "intent": "recap", "injection": False})
+    context = " ".join(m["content"] or "" for m in c.planning_calls()[0][1]["messages"] if m["role"] == "system")
+    assert "Earlier conversation from ticket ESC-100101" in context and "I want to cancel my subscription" in context
+
+
+async def test_stranger_sees_no_transcript():
+    c = Convo()
+    answer, _ = await c.say("I have ticket ESC-100101")
+    assert "verify first" in answer["text"] and "Last time" not in answer["text"]
+    assert answer["session"]["resumed_ticket"] is None

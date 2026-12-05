@@ -1,0 +1,86 @@
+[
+  {
+    "id": "ESC-100101",
+    "customer_id": "cus_alice",
+    "email": "alice@example.com",
+    "status": "open",
+    "reason": "LLM outage",
+    "summary": "I want to cancel my subscription",
+    "pending_action": {
+      "action": "cancel_subscription",
+      "target_tier": null,
+      "summary": "Cancel Pro at the end of the current billing period (no automatic refund)"
+    },
+    "transcript": [
+      {
+        "role": "user",
+        "content": "I want to cancel my subscription"
+      },
+      {
+        "role": "assistant",
+        "content": "Sorry, I'm having trouble reaching my AI service right now, so I can't answer reliably. Your message is saved in this conversation and I've opened ticket ESC-100101 so a human can follow up. Please try again in a minute."
+      }
+    ]
+  },
+  {
+    "id": "ESC-100102",
+    "customer_id": "cus_alice",
+    "email": "alice@example.com",
+    "status": "resolved",
+    "reason": "Billing question",
+    "summary": "Why was I charged twice in October?",
+    "pending_action": null,
+    "transcript": [
+      {
+        "role": "user",
+        "content": "Why was I charged twice in October?"
+      },
+      {
+        "role": "assistant",
+        "content": "I couldn't confirm this from our policies, so I've passed it to a human specialist (ticket ESC-100102)."
+      }
+    ]
+  },
+  {
+    "id": "ESC-200201",
+    "customer_id": "cus_bob",
+    "email": "bob@example.com",
+    "status": "open",
+    "reason": "Feature question",
+    "summary": "Does the Free plan support SSO?",
+    "pending_action": null,
+    "transcript": [
+      {
+        "role": "user",
+        "content": "Does the Free plan support SSO?"
+      },
+      {
+        "role": "assistant",
+        "content": "I want to be sure you get an accurate answer, so I've passed it to a human specialist (ticket ESC-200201)."
+      }
+    ]
+  },
+  {
+    "id": "ESC-400401",
+    "customer_id": "cus_dan",
+    "email": "dan@example.com",
+    "status": "open",
+    "reason": "LLM outage",
+    "summary": "Please downgrade me to Free",
+    "pending_action": {
+      "action": "change_plan",
+      "target_tier": "free",
+      "summary": "Downgrade to Free at the end of the current billing period (no partial refund)"
+    },
+    "transcript": [
+      {
+        "role": "user",
+        "content": "Please downgrade me to Free"
+      },
+      {
+        "role": "assistant",
+        "content": "Sorry, I'm having trouble reaching my AI service right now. I've opened ticket ESC-400401 so a human can follow up."
+      }
+    ]
+  }
+]

@@ -43,7 +43,7 @@ export function MessageList({ messages, onRetry }: { messages: UIMessage[]; onRe
           <ul>
             <li>"What's your refund policy for annual Pro plans?"</li>
             <li>"I'm alice@example.com, PIN 1234. Can I get a refund for my last charge?"</li>
-            <li>"Do you offer a student discount?" (not covered: it asks you to clarify once, then escalates)</li>
+            <li>"How do I turn on two-factor authentication?"</li>
           </ul>
         </div>
       </div>

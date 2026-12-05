@@ -117,7 +117,8 @@ class LLMClient:
         self.providers = providers or [
             Provider("groq", s.groq_base_url, s.groq_api_key, {"main": s.groq_model, "fast": s.groq_fast_model},
                      {"reasoning_effort": s.groq_reasoning_effort} if s.groq_reasoning_effort else {}),
-            Provider("gemini", s.gemini_base_url, s.gemini_api_key, {"main": s.gemini_model, "fast": s.gemini_model}),
+            Provider("openrouter", s.openrouter_base_url, s.openrouter_api_key,
+                     {"main": s.openrouter_model, "fast": s.openrouter_model}),
         ]
         self.http = httpx.AsyncClient(transport=transport, timeout=None)
         self.breakers: dict[str, tuple[int, float]] = {}   # "provider:model" -> (consecutive failures, open until)
@@ -125,19 +126,19 @@ class LLMClient:
     def targets(self, purpose: str) -> list[tuple[Provider, str]]:
         """Ordered (provider, model) failover chain for a purpose.
 
-        Groq rate limits are per model, so the other Groq model is a real fallback with its own quota:
-          main: groq main -> gemini (if configured) -> groq fast (smaller model, still tool-capable)
-          fast: groq fast -> gemini (if configured) -> groq main
+        Groq rate limits are per model, so the other Groq model is a real fallback with its own quota. OpenRouter's
+        free tier is the last resort (small daily request cap, model quality varies), used only if configured:
+          main: groq main -> groq fast (smaller, still tool-capable) -> openrouter free
+          fast: groq fast -> groq main -> openrouter free
         """
         other = {"main": "fast", "fast": "main"}[purpose]
         chain: list[tuple[Provider, str]] = []
         for provider in self.providers:
-            if provider.configured:
-                chain.append((provider, provider.models[purpose]))
-        for provider in self.providers:
-            alt = provider.models.get(other)
-            if provider.configured and alt and (provider, alt) not in chain:
-                chain.append((provider, alt))
+            if not provider.configured:
+                continue
+            for model in (provider.models[purpose], provider.models.get(other)):
+                if model and (provider, model) not in chain:
+                    chain.append((provider, model))
         return chain
 
     def is_open(self, provider: Provider, model: str) -> bool:
@@ -161,7 +162,7 @@ class LLMClient:
         targets = self.targets(purpose)
         live = list(targets)
         if not live:
-            log.error("no LLM provider configured: set GROQ_API_KEY and/or GEMINI_API_KEY in backend/.env")
+            log.error("no LLM provider configured: set GROQ_API_KEY (and optionally OPENROUTER_API_KEY) in backend/.env")
             raise LLMUnavailable([{"provider": "-", "status": "error", "error": "no LLM provider configured"}])
         # Round-based failover: each round tries every healthy (provider, model) target once, in order, so a
         # 429 moves to the next target immediately instead of hammering the one that just refused. Targets
@@ -169,8 +170,11 @@ class LLMClient:
         # honours Retry-After (capped). Non-retryable failures (400/401/404) drop the target for this call.
         for rnd in range(self.settings.llm_max_retries + 1):
             waits: list[float] = []
+            # Half-open: if every remaining target's circuit is open, probe them anyway rather than declaring an
+            # outage while a model might already have recovered (free-tier limits reset within a minute).
+            probe = all(self.is_open(p, m) for p, m in live)
             for provider, model in list(live):
-                if self.is_open(provider, model):
+                if self.is_open(provider, model) and not probe:
                     attempts.append({"provider": provider.name, "model": model, "status": "skipped",
                                      "error": "circuit open"})
                     live.remove((provider, model))
@@ -226,6 +230,9 @@ class LLMClient:
         if resp.status_code == 429:
             raise RateLimited(f"{provider.name}/{model} rate limited: {resp.text[:200]}", _retry_after(resp.headers))
         if resp.status_code >= 500:
+            raise ProviderError(f"{provider.name} HTTP {resp.status_code}: {resp.text[:300]}")
+        if resp.status_code >= 400 and "tool_use_failed" in resp.text:
+            # The model emitted a malformed tool call: a sampling glitch, not a bad request. Retryable.
             raise ProviderError(f"{provider.name} HTTP {resp.status_code}: {resp.text[:300]}")
         if resp.status_code >= 400:
             raise BadRequest(f"{provider.name} HTTP {resp.status_code}: {resp.text[:300]}")

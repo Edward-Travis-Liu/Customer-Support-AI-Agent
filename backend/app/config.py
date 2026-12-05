@@ -14,7 +14,7 @@ class Settings(BaseSettings):
     db_max_idle_s: float = 60.0        # recycle idle connections before Neon/proxies drop them
     cors_origins: str = "http://localhost:3000"
 
-    # LLM providers (both expose OpenAI-compatible chat completions APIs)
+    # LLM providers (both expose OpenAI-compatible chat completions APIs; only GROQ_API_KEY is required)
     groq_api_key: str = ""
     groq_base_url: str = "https://api.groq.com/openai/v1"
     # Groq retired the Llama 3.x models on 2026-08-16; GPT-OSS is its recommended replacement.
@@ -23,9 +23,13 @@ class Settings(BaseSettings):
     groq_reasoning_effort: str = "low"     # GPT-OSS is a reasoning model; "low" keeps latency and tokens down
     groq_stt_model: str = "whisper-large-v3-turbo"
 
-    gemini_api_key: str = ""
-    gemini_base_url: str = "https://generativelanguage.googleapis.com/v1beta/openai"
-    gemini_model: str = "gemini-3.8-flash"   # 2.5 models were retired on 2026-12-01
+    # Optional last-resort fallback: OpenRouter's free tier (no credit card). "openrouter/free" is its Free
+    # Models Router: it picks an available free model that supports the request's features (e.g. tool calling),
+    # so it survives the frequent churn of individual ":free" model ids. Pin one (e.g. a ":free" id) if you
+    # prefer reproducible behaviour.
+    openrouter_api_key: str = ""
+    openrouter_base_url: str = "https://openrouter.ai/api/v1"
+    openrouter_model: str = "openrouter/free"
 
     llm_timeout_s: float = 20.0
     llm_max_retries: int = 2           # retries per provider before failing over

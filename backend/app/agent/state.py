@@ -39,6 +39,12 @@ class SessionState:
     completed_actions: list[dict] = field(default_factory=list)
     tickets: list[str] = field(default_factory=list)
     clarification_pending: bool = False     # the previous assistant turn asked the customer to clarify
+    # Credentials exactly as the customer typed/said them (captured by code from their messages). Verification
+    # uses only these, never values the model supplies, so a PIN can't be guessed or hallucinated.
+    cited_ticket: str | None = None         # ticket id the customer quoted (shown again once they verify)
+    resumed_ticket: dict | None = None      # {id, transcript}: earlier conversation the verified owner picked up
+    offered_email: str | None = None
+    offered_pin: str | None = None          # kept only until the next verification attempt; never sent to the UI
 
     @property
     def verification_locked(self) -> bool:
@@ -46,6 +52,10 @@ class SessionState:
 
     def to_json(self) -> dict:
         return asdict(self)
+
+    def public_json(self) -> dict:
+        """What the browser gets: no PIN."""
+        return {k: v for k, v in asdict(self).items() if k != "offered_pin"}
 
     @classmethod
     def from_json(cls, data: dict | None) -> "SessionState":
@@ -73,6 +83,7 @@ class TurnState:
     run_id: str
     user_message: str
     mode: str = "chat"
+    session_id: str = ""
     in_scope: bool = True
     requires_policy: bool = True
     intent: str = "unknown"

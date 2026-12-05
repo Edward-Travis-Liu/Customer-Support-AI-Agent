@@ -65,6 +65,7 @@ export interface AnswerEvent {
   run_id: string;
   text: string;
   outcome: string;
+  end_voice?: boolean; // the customer asked to end voice mode (or said goodbye) by voice
   citations: Citation[];
   confidence: { retrieval_similarity?: number | null; grounded?: boolean | null };
   session: SessionState;
@@ -120,7 +121,8 @@ async function json<T>(path: string, init?: RequestInit): Promise<T> {
 
 export const api = {
   health: () => json<{ ok: boolean; chunks: number; providers: { name: string; configured: boolean; circuit_open: boolean }[] }>("/api/health"),
-  meta: () => json<{ chaos_modes: string[]; demo_customers: { email: string; pin: string; tier: string; billing: string | null; status: string }[] }>("/api/meta"),
+  meta: () => json<{ chaos_modes: string[]; demo_customers: { email: string; pin: string; tier: string; billing: string | null; status: string }[];
+    demo_tickets?: { id: string; email: string; status: string; summary: string; resumable: boolean }[] }>("/api/meta"),
   session: (id: string) =>
     json<{ state: SessionState; messages: { role: string; content: string; mode: string; meta: Record<string, unknown> }[] }>(`/api/sessions/${id}`),
   runs: (id: string) =>

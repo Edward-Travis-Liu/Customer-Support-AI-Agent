@@ -29,6 +29,7 @@ log = logging.getLogger("support_agent")
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     await init_pool()
+    await memory.seed_tickets()               # example tickets for testers (idempotent)
     await asyncio.to_thread(warmup)          # load the embedding model before the first request
     yield
     await close_pool()
@@ -134,7 +135,7 @@ async def speech_to_text(audio: UploadFile = File(...)):
 async def get_session(session_id: str):
     state = await memory.load_session(session_id)
     msgs = await memory.history(session_id, limit=200)
-    return {"state": state.to_json(), "messages": msgs}
+    return {"state": state.public_json(), "messages": msgs}
 
 
 @app.post("/api/sessions/{session_id}/interrupt")
@@ -151,6 +152,7 @@ async def get_runs(session_id: str):
 async def reset_session(session_id: str):
     async with connection() as conn:
         await conn.execute("DELETE FROM sessions WHERE id = %s", (session_id,))
+    crm.reset(session_id)
     return {"deleted": True}
 
 
@@ -159,4 +161,6 @@ async def meta():
     """Demo helpers for the UI: chaos modes and the mock customers' test credentials."""
     return {"chaos_modes": chaos.MODES,
             "demo_customers": [{"email": c["email"], "pin": c["pin"], "tier": c["tier"],
-                                "billing": c["billing"], "status": c["contract_status"]} for c in crm._SEED]}
+                                "billing": c["billing"], "status": c["contract_status"]} for c in crm._SEED],
+            "demo_tickets": [{"id": t["id"], "email": t["email"], "status": t["status"], "summary": t["summary"],
+                              "resumable": bool(t["pending_action"])} for t in memory.DEMO_TICKETS]}

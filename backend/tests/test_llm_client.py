@@ -13,7 +13,7 @@ pytestmark = pytest.mark.asyncio(loop_scope="session")
 def groq_only(handler):
     return LLMClient(providers=[
         Provider("groq", "http://groq", "k", {"main": "big", "fast": "small"}),
-        Provider("gemini", "http://gemini", "", {"main": "g", "fast": "g"}),   # not configured
+        Provider("openrouter", "http://openrouter", "", {"main": "o", "fast": "o"}),   # not configured
     ], transport=httpx.MockTransport(handler))
 
 
@@ -62,3 +62,21 @@ async def test_non_retryable_error_drops_target():
     client = groq_only(handler)
     await client.chat([{"role": "user", "content": "x"}])
     assert calls == ["big", "small"]
+
+
+async def test_openrouter_is_last_resort_after_both_groq_models():
+    seen = []
+
+    def handler(req):
+        model = json.loads(req.content)["model"]
+        seen.append(model)
+        if model in ("big", "small"):
+            return httpx.Response(429, json={"error": "rate limit"})
+        return httpx.Response(200, json=completion("hi"))
+
+    client = LLMClient(providers=[
+        Provider("groq", "http://groq", "k", {"main": "big", "fast": "small"}),
+        Provider("openrouter", "http://openrouter", "k", {"main": "openrouter/free", "fast": "openrouter/free"}),
+    ], transport=httpx.MockTransport(handler))
+    result = await client.chat([{"role": "user", "content": "x"}])
+    assert seen == ["big", "small", "openrouter/free"] and result.provider == "openrouter"

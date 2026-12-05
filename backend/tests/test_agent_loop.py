@@ -5,13 +5,14 @@ import uuid
 import pytest
 
 from app import chaos
+from app.config import get_settings
 from app.agent.loop import AgentRun
 from tests.conftest import FakeLLM, completion
 
 pytestmark = pytest.mark.asyncio(loop_scope="session")
 
 
-async def run(fake: FakeLLM, message: str, session_id: str | None = None, modes=None):
+async def run(fake: FakeLLM, message: str, session_id: str | None = None, modes=None, mode: str = "chat"):
     events = []
 
     async def emit(event, data):
@@ -19,7 +20,7 @@ async def run(fake: FakeLLM, message: str, session_id: str | None = None, modes=
 
     chaos.activate(modes or [])
     sid = session_id or f"test_{uuid.uuid4().hex[:10]}"
-    await AgentRun(sid, message, "chat", fake.client(), emit).run()
+    await AgentRun(sid, message, mode, fake.client(), emit).run()
     answer = next(d for e, d in events if e == "answer")
     steps = [d for e, d in events if e == "step"]
     return answer, steps, events, sid
@@ -35,12 +36,11 @@ def cite_first_result(body):
 
 async def test_multi_step_tool_chain_then_grounded_answer():
     fake = FakeLLM(plan=[
-        completion(tool_calls=[("verify_identity", {"email": "alice@example.com", "pin": "1234"})]),
-        # no get_account step: code loads the account right after verification
+        # no verify / get_account steps: code verifies the typed email + PIN and loads the account
         completion(tool_calls=[("search_policies", {"query": "pro monthly refund"})]),
         cite_first_result,
     ])
-    answer, steps, events, _ = await run(fake, "I'm alice@example.com, PIN 1234. Can I get a refund?")
+    answer, steps, events, _ = await run(fake, "I'm alice@example.com, PIN 1234. How long is the refund window?")
     assert answer["outcome"] == "answered" and answer["citations"]
     assert answer["confidence"]["grounded"] is True
     tools = [s["tool"] for s in steps if s.get("tool") and s["status"] == "done"]
@@ -67,7 +67,8 @@ async def test_invented_citation_regenerates_then_escalates():
     ])
     answer, steps, _, _ = await run(fake, "Can I get a refund?")
     assert any("regenerating" in s["detail"] for s in steps)
-    assert answer["outcome"] == "escalated" and "ESC-" in answer["text"]
+    # Unverified: the escalation is held until they verify, because every ticket belongs to a customer.
+    assert answer["outcome"] == "escalated" and "4-digit PIN" in answer["text"] and "ESC-" not in answer["text"]
 
 
 async def test_verifier_rejection_escalates():
@@ -96,8 +97,8 @@ async def test_primary_provider_down_fails_over():
                    classify={"in_scope": True, "requires_policy": False, "intent": "greeting", "injection": False})
     answer, steps, _, _ = await run(fake, "hello", modes=["llm_primary_down"])
     assert answer["outcome"] == "answered"
-    assert {c[0] for c in fake.calls} == {"gemini"}
-    assert any(s["label"] == "LLM fallback" and "gemini" in s["detail"] for s in steps)
+    assert {c[1]["model"] for c in fake.calls} == {get_settings().groq_fast_model}   # same provider, other model
+    assert any(s["label"] == "LLM fallback" and "gpt-oss-20b: ok" in s["detail"] for s in steps)
 
 
 async def test_all_providers_down_degrades_gracefully():
@@ -228,7 +229,7 @@ async def test_unclear_request_asks_once_then_escalates():
     assert first["session"]["clarification_pending"] is True
     assert all("routing classifier" in c[1]["messages"][0]["content"] for c in fake.calls)   # no planning calls
     second, _, _, _ = await run(FakeLLM(plan=[], classify=UNCLEAR), "the stuff thing", session_id=sid)
-    assert second["outcome"] == "escalated" and "ESC-" in second["text"]
+    assert second["outcome"] == "escalated" and "4-digit PIN" in second["text"]   # ticket opens once verified
 
 
 async def test_low_retrieval_confidence_clarifies_then_escalates(monkeypatch):

@@ -3,16 +3,21 @@
 //   mic -> AudioWorklet (PCM frames) -> energy VAD with adaptive noise floor -> utterance (WAV, 16 kHz)
 //       -> backend /api/stt (Whisper) -> same agent as chat (mode=voice) -> browser speechSynthesis
 //
-// Barge-in: the VAD keeps running while the assistant is thinking or speaking. Sustained speech above a
-// *higher* threshold (to reject the assistant's own voice leaking from speakers) fires onBargeIn, which
-// the UI uses to (a) cancel TTS and report how much was actually spoken, or (b) abort the in-flight run.
+// Barge-in: the VAD keeps running while the assistant is thinking or speaking, with a *higher* threshold
+// (to reject the assistant's own voice leaking from speakers). It is two-stage so a cough doesn't cut the
+// answer off: ~120 ms of speech silences TTS at once (onBargeInTentative); ~450 ms of voiced speech confirms it
+// (onBargeIn: drop the rest of the answer and report how much was heard); a short burst followed by silence
+// resumes playback from the interrupted word (onBargeInCancel).
 
 export type VoiceState = "off" | "listening" | "user-speaking" | "transcribing" | "thinking" | "speaking";
 
 interface VoiceCallbacks {
   onUtterance: (wav: Blob) => void;
   onBargeIn: () => void;
+  onBargeInTentative?: () => void;
+  onBargeInCancel?: () => void;
   onSpeechStart?: () => void;
+  onNoise?: () => void; // speech started but was too short to be a turn (cough, click)
 }
 
 const TARGET_RATE = 16000;
@@ -29,6 +34,8 @@ export class VoiceEngine {
   private speaking = false;
   private speechFrames = 0;
   private silenceFrames = 0;
+  private voicedFrames = 0;
+  private pendingBargeIn = false;
   private frameMs = FRAME_MS;
   /** While the assistant is busy, speech must be louder and longer to count (echo rejection). */
   assistantBusy = false;
@@ -58,7 +65,7 @@ export class VoiceEngine {
     void this.ctx?.close();
     this.ctx = this.stream = this.node = this.analyser = null;
     this.frames = [];
-    this.speaking = false;
+    this.speaking = this.pendingBargeIn = false;
   }
 
   private onFrame(frame: Float32Array) {
@@ -68,37 +75,61 @@ export class VoiceEngine {
     const rms = Math.sqrt(sum / frame.length);
 
     // Thresholds: normal turn-taking vs barge-in while the assistant talks.
-    const threshold = this.assistantBusy ? Math.max(this.noiseFloor * 6, 0.04) : Math.max(this.noiseFloor * 3, 0.012);
-    const startFrames = Math.ceil((this.assistantBusy ? 250 : 90) / this.frameMs);
-    const endFrames = Math.ceil(750 / this.frameMs);
+    // The noise floor is frozen while the assistant is busy (see below), so its own voice leaking into the mic
+    // can't raise the bar a real interruption has to clear.
+    const threshold = this.assistantBusy ? Math.max(this.noiseFloor * 4, 0.02) : Math.max(this.noiseFloor * 3, 0.012);
+    const startFrames = Math.ceil((this.assistantBusy ? 120 : 90) / this.frameMs);
+    // 1.4 s of silence ends a turn, so "um..." or a short pause mid-sentence doesn't hand the turn over
+    // (and an utterance that still ends mid-sentence is merged with the next one in SupportApp).
+    const endFrames = Math.ceil(1400 / this.frameMs);
     const isSpeech = rms > threshold;
 
     if (!this.speaking) {
-      if (!isSpeech) this.noiseFloor = this.noiseFloor * 0.97 + rms * 0.03; // adapt to room noise
+      // Adapt to room noise only while the assistant is quiet: adapting to its TTS echo made barge-in take seconds.
+      if (!isSpeech && !this.assistantBusy) this.noiseFloor = this.noiseFloor * 0.97 + rms * 0.03;
       this.preRoll.push(frame);
       if (this.preRoll.length > Math.ceil(300 / this.frameMs)) this.preRoll.shift();
       this.speechFrames = isSpeech ? this.speechFrames + 1 : 0;
       if (this.speechFrames >= startFrames) {
         this.speaking = true;
         this.silenceFrames = 0;
+        this.voicedFrames = this.speechFrames;
         this.frames = [...this.preRoll];
         this.preRoll = [];
-        if (this.assistantBusy) this.cb.onBargeIn();
-        this.cb.onSpeechStart?.();
+        if (this.assistantBusy) {
+          this.pendingBargeIn = true; // pause first, decide once we know it's sustained speech
+          this.cb.onBargeInTentative?.();
+        } else this.cb.onSpeechStart?.();
       }
       return;
     }
 
     this.frames.push(frame);
     this.silenceFrames = isSpeech ? 0 : this.silenceFrames + 1;
+    if (isSpeech) this.voicedFrames++;
+    if (this.pendingBargeIn) {
+      if (this.voicedFrames * this.frameMs >= 450) {
+        this.pendingBargeIn = false; // real speech: interrupt for good
+        this.cb.onBargeIn();
+        this.cb.onSpeechStart?.();
+      } else if (this.silenceFrames * this.frameMs >= 300) {
+        this.pendingBargeIn = false; // cough / click / short noise: resume and forget it
+        this.speaking = false;
+        this.speechFrames = 0;
+        this.frames = [];
+        this.cb.onBargeInCancel?.();
+      }
+      return;
+    }
     const tooLong = this.frames.length * this.frameMs > 15000;
     if (this.silenceFrames >= endFrames || tooLong) {
       this.speaking = false;
       this.speechFrames = 0;
-      const voicedMs = (this.frames.length - this.silenceFrames) * this.frameMs;
+      const voicedMs = this.voicedFrames * this.frameMs; // only frames above the threshold count
       const audio = this.frames;
       this.frames = [];
-      if (voicedMs >= 350 && this.ctx) this.cb.onUtterance(encodeWav(audio, this.ctx.sampleRate));
+      if (voicedMs >= 450 && this.ctx) this.cb.onUtterance(encodeWav(audio, this.ctx.sampleRate));
+      else this.cb.onNoise?.();
     }
   }
 
@@ -165,29 +196,43 @@ export class Speaker {
   private spokenUpTo = 0;
   private text = "";
   private active = false;
+  private held = false;
+  private gen = 0; // utterances from a cancelled generation must not update progress or fire onEnd
+  private onProgress: (spoken: number) => void = () => {};
+  private onEnd: () => void = () => {};
 
   speak(text: string, onProgress: (spoken: number) => void, onEnd: () => void) {
     this.stop();
     this.text = speakable(text);
     this.spokenUpTo = 0;
+    this.onProgress = onProgress;
+    this.onEnd = onEnd;
     this.active = true;
-    const sentences = this.text.match(/[^.!?]+[.!?]*\s*/g) ?? [this.text];
-    let offset = 0;
+    this.speakFrom(0);
+  }
+
+  private speakFrom(start: number) {
+    const gen = ++this.gen;
+    const rest = this.text.slice(start);
+    const sentences = rest.match(/[^.!?]+[.!?]*\s*/g) ?? [rest];
+    let offset = start;
     sentences.forEach((sentence, i) => {
       const u = new SpeechSynthesisUtterance(sentence);
       const base = offset;
       u.rate = 1.05;
       u.onboundary = (e) => {
+        if (gen !== this.gen) return;
         this.spokenUpTo = Math.max(this.spokenUpTo, base + e.charIndex);
-        onProgress(this.spokenUpTo);
+        this.onProgress(this.spokenUpTo);
       };
       u.onerror = () => u.onend?.(new Event("end") as SpeechSynthesisEvent); // no voice / blocked: don't hang
       u.onend = () => {
+        if (gen !== this.gen) return; // cancelled by hold()/stop(): this sentence was NOT fully heard
         this.spokenUpTo = base + sentence.length;
-        onProgress(this.spokenUpTo);
+        this.onProgress(this.spokenUpTo);
         if (i === sentences.length - 1 && this.active) {
           this.active = false;
-          onEnd();
+          this.onEnd();
         }
       };
       offset += sentence.length;
@@ -195,10 +240,28 @@ export class Speaker {
     });
   }
 
+  /** Silence playback right away but keep the answer, in case the "interruption" was just a cough.
+   *  (cancel + re-speak instead of speechSynthesis.pause(), which is unreliable across browsers/voices.) */
+  hold() {
+    if (!this.active || this.held) return;
+    this.held = true;
+    this.gen++;
+    speechSynthesis.cancel();
+  }
+
+  /** It was only noise: continue from the start of the word we stopped in. */
+  resume() {
+    if (!this.active || !this.held) return;
+    this.held = false;
+    const from = this.text.lastIndexOf(" ", this.spokenUpTo) + 1;
+    this.speakFrom(Math.max(0, from));
+  }
+
   /** Stop speaking; returns the text the customer actually heard. */
   stop(): string {
     const wasActive = this.active;
-    this.active = false;
+    this.active = this.held = false;
+    this.gen++;
     speechSynthesis.cancel();
     return wasActive ? this.text.slice(0, this.spokenUpTo).trim() : this.text;
   }
@@ -214,6 +277,18 @@ export class Speaker {
   get fullText() {
     return this.text;
   }
+}
+
+/** True when a transcript is just the assistant's own voice picked up by the mic (speaker echo):
+ *  nearly all of its words appear, in order, inside what the assistant was saying. */
+export function isEcho(transcript: string, assistantText: string): boolean {
+  const norm = (t: string) => t.toLowerCase().replace(/[^a-z0-9' ]+/g, " ").trim();
+  const words = norm(transcript).split(/\s+/).filter(Boolean);
+  if (words.length < 4 || !assistantText) return false; // "yes to confirm" may be a real reply
+  const said = ` ${norm(assistantText).replace(/\s+/g, " ")} `;
+  // STT often garbles the first/last word of a clipped fragment ("They'll" -> "I'll"), so also try without them.
+  const cuts = [words, words.slice(1), words.slice(0, -1), words.slice(1, -1)].filter((w) => w.length >= 4);
+  return cuts.some((w) => said.includes(` ${w.join(" ")} `));
 }
 
 /** Optional live caption while the user speaks (Chrome/Edge Web Speech API). Display only: the
